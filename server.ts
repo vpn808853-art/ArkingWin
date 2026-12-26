@@ -11,7 +11,14 @@ const __dirname = path.dirname(__filename);
 const PORT = 3000;
 const app = express();
 
-app.use(express.json({ limit: '64kb' }));
+app.use(
+  express.json({
+    limit: '64kb',
+    verify: (req, _res, buf) => {
+      (req as Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  })
+);
 
 // Ephemeral fallback signing key when SESSION_SECRET is unset
 const SESSION_SIGNING_KEY =
@@ -20,6 +27,7 @@ const SESSION_SIGNING_KEY =
 
 const DATA_DIR = path.resolve(__dirname, '.data');
 const MEMBERS_FILE = path.join(DATA_DIR, 'members.json');
+const CASHFREE_ORDERS_FILE = path.join(DATA_DIR, 'cashfree_orders.json');
 
 interface StoredMember {
   userId10: string;
@@ -31,6 +39,19 @@ interface StoredMember {
   salt: string;
   hash: string;
   createdAt: string;
+}
+
+interface TrackedCashfreeOrder {
+  orderId: string;
+  customerId: string;
+  expectedAmount: number;
+  env: 'sandbox' | 'production';
+  cfOrderId?: string;
+  orderStatus: string;
+  credited: boolean;
+  bankReference?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 function loadMembers(): StoredMember[] {
@@ -51,6 +72,30 @@ function saveMembers(members: StoredMember[]): void {
   const tempFile = `${MEMBERS_FILE}.tmp`;
   fs.writeFileSync(tempFile, JSON.stringify(members, null, 2), 'utf8');
   fs.renameSync(tempFile, MEMBERS_FILE);
+}
+
+function loadCashfreeOrders(): Record<string, TrackedCashfreeOrder> {
+  try {
+    if (!fs.existsSync(CASHFREE_ORDERS_FILE)) return {};
+    const raw = fs.readFileSync(CASHFREE_ORDERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, TrackedCashfreeOrder>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveCashfreeOrders(orders: Record<string, TrackedCashfreeOrder>): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  const entries = Object.entries(orders).slice(-500);
+  const pruned = Object.fromEntries(entries);
+  const tempFile = `${CASHFREE_ORDERS_FILE}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(pruned, null, 2), 'utf8');
+  fs.renameSync(tempFile, CASHFREE_ORDERS_FILE);
 }
 
 function generateUnique10DigitId(existingIds: Set<string>): string {
@@ -365,13 +410,116 @@ function getCashfreeBaseUrl(env: unknown): string {
     : 'https://sandbox.cashfree.com/pg';
 }
 
+function resolveAppOrigin(req: Request): string | null {
+  const envUrl = (process.env.APP_URL || '').trim();
+  if (envUrl && /^https?:\/\/[a-zA-Z0-9.-]+(:\d+)?(\/.*)?$/i.test(envUrl)) {
+    try {
+      return new URL(envUrl).origin;
+    } catch {
+      // fall through
+    }
+  }
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+    .split(',')[0]
+    .trim();
+  const host = (forwardedHost || req.get('host') || '').trim();
+  if (!/^[a-zA-Z0-9.-]+(:\d+)?$/.test(host)) {
+    return null;
+  }
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto =
+    forwardedProto === 'https' || forwardedProto === 'http'
+      ? forwardedProto
+      : host.includes('localhost') || host.startsWith('127.0.0.1')
+        ? 'http'
+        : 'https';
+  return `${proto}://${host}`;
+}
+
+function detectCashfreeKeyEnv(appId: string, secretKey: string): 'sandbox' | 'production' {
+  if (appId.toUpperCase().startsWith('TEST') || secretKey.includes('_test_')) {
+    return 'sandbox';
+  }
+  return 'production';
+}
+
 app.get('/api/cashfree/status', (_req: Request, res: Response) => {
   const { appId, secretKey } = getCashfreeCredentials();
   const configured = Boolean(appId && secretKey);
+  const detectedEnv = configured ? detectCashfreeKeyEnv(appId, secretKey) : 'sandbox';
   res.json({
     configured,
     appIdPreview: appId ? `${appId.slice(0, 6)}••••` : null,
+    detectedEnv,
+    serverAvailable: true,
   });
+});
+
+app.post('/api/cashfree/test-connection', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as Record<string, unknown>;
+    const env = body?.env === 'production' ? 'production' : 'sandbox';
+    const { appId, secretKey } = getCashfreeCredentials();
+    if (!appId || !secretKey) {
+      res.json({
+        ok: false,
+        configured: false,
+        env,
+        message:
+          'CASHFREE_APP_ID and CASHFREE_SECRET_KEY are not set in AI Studio Secrets.',
+      });
+      return;
+    }
+
+    const probeOrderId = `probe_${Date.now()}`;
+    const cfRes = await fetch(
+      `${getCashfreeBaseUrl(env)}/orders/${probeOrderId}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-api-version': '2023-08-01',
+          'x-client-id': appId,
+          'x-client-secret': secretKey,
+        },
+      }
+    );
+
+    const cfData = (await cfRes.json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
+
+    if (cfRes.status === 404 || cfRes.ok) {
+      res.json({
+        ok: true,
+        configured: true,
+        env,
+        message: `Connected cleanly to Cashfree ${env.toUpperCase()} API.`,
+      });
+      return;
+    }
+
+    res.json({
+      ok: false,
+      configured: true,
+      env,
+      message:
+        typeof cfData.message === 'string'
+          ? `Cashfree rejected credentials (${cfRes.status}): ${cfData.message}`
+          : `Cashfree returned status ${cfRes.status}. Verify Sandbox vs Production keys.`,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      configured: false,
+      message:
+        err instanceof Error ? err.message : 'Failed to reach Cashfree API.',
+    });
+  }
 });
 
 app.post('/api/cashfree/create-order', async (req: Request, res: Response) => {
@@ -380,21 +528,30 @@ app.post('/api/cashfree/create-order', async (req: Request, res: Response) => {
     const rawAmount = Number(body?.amount);
     const customerId =
       typeof body?.customerId === 'string' &&
-      /^[a-zA-Z0-9_-]{1,64}$/.test(body.customerId)
+      /^[a-zA-Z0-9_-]{1,50}$/.test(body.customerId)
         ? body.customerId
         : 'guest_player';
+    const customerName =
+      typeof body?.customerName === 'string' && body.customerName.trim()
+        ? body.customerName
+            .replace(/[^a-zA-Z0-9 ._-]/g, '')
+            .trim()
+            .slice(0, 60) || 'ArkingWin Player'
+        : 'ArkingWin Player';
     const customerEmail =
       typeof body?.customerEmail === 'string' &&
-      body.customerEmail.includes('@') &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.customerEmail.trim()) &&
       body.customerEmail.length <= 120
         ? body.customerEmail.trim()
-        : 'player@arkingwin.app';
-    const customerPhone =
-      typeof body?.customerPhone === 'string' &&
-      /^[0-9]{10}$/.test(body.customerPhone)
-        ? body.customerPhone
-        : '9999999999';
-    const env = body?.env === 'production' ? 'production' : 'sandbox';
+        : `${customerId}@arkingwin.app`;
+    const cleanPhone =
+      typeof body?.customerPhone === 'string'
+        ? body.customerPhone.replace(/\D/g, '')
+        : '';
+    const customerPhone = /^[6-9][0-9]{9}$/.test(cleanPhone)
+      ? cleanPhone
+      : '9876543210';
+    const requestedEnv = body?.env === 'production' ? 'production' : 'sandbox';
 
     if (!Number.isFinite(rawAmount) || rawAmount < 100 || rawAmount > 50000) {
       res.status(400).json({
@@ -404,7 +561,7 @@ app.post('/api/cashfree/create-order', async (req: Request, res: Response) => {
     }
 
     const amount = Math.round(rawAmount * 100) / 100;
-    const orderId = `cf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const orderId = `cf_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const { appId, secretKey } = getCashfreeCredentials();
 
     if (!appId || !secretKey) {
@@ -412,18 +569,23 @@ app.post('/api/cashfree/create-order', async (req: Request, res: Response) => {
         configured: false,
         orderId,
         amount,
-        env,
+        env: requestedEnv,
         message:
           'Cashfree API keys (CASHFREE_APP_ID & CASHFREE_SECRET_KEY) are not set in server Secrets.',
       });
       return;
     }
 
-    const appUrl = (process.env.APP_URL || '').trim();
-    const returnUrl =
-      appUrl && /^https?:\/\//i.test(appUrl)
-        ? `${appUrl.replace(/\/$/, '')}/?cf_order_id=${orderId}`
-        : undefined;
+    const env = detectCashfreeKeyEnv(appId, secretKey);
+
+    const origin = resolveAppOrigin(req);
+    const isHttpsOrigin = Boolean(origin && origin.startsWith('https://'));
+    const returnUrl = origin
+      ? `${isHttpsOrigin || env === 'sandbox' ? origin : origin.replace(/^http:\/\//i, 'https://')}/?cf_order_id={order_id}&cf_env=${env}`
+      : undefined;
+    const notifyUrl = isHttpsOrigin
+      ? `${origin}/api/cashfree/webhook`
+      : undefined;
 
     const payload: Record<string, unknown> = {
       order_id: orderId,
@@ -431,20 +593,25 @@ app.post('/api/cashfree/create-order', async (req: Request, res: Response) => {
       order_currency: 'INR',
       customer_details: {
         customer_id: customerId,
+        customer_name: customerName,
         customer_email: customerEmail,
         customer_phone: customerPhone,
       },
       order_note: `ArkingWin Wallet Recharge ${orderId}`,
     };
 
-    if (returnUrl) {
-      payload.order_meta = { return_url: returnUrl };
+    if (returnUrl || notifyUrl) {
+      payload.order_meta = {
+        ...(returnUrl ? { return_url: returnUrl } : {}),
+        ...(notifyUrl ? { notify_url: notifyUrl } : {}),
+      };
     }
 
     const cfRes = await fetch(`${getCashfreeBaseUrl(env)}/orders`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         'x-api-version': '2023-08-01',
         'x-client-id': appId,
         'x-client-secret': secretKey,
@@ -452,7 +619,10 @@ app.post('/api/cashfree/create-order', async (req: Request, res: Response) => {
       body: JSON.stringify(payload),
     });
 
-    const cfData = (await cfRes.json()) as Record<string, unknown>;
+    const cfData = (await cfRes.json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
     if (!cfRes.ok) {
       res.status(cfRes.status).json({
         configured: true,
@@ -464,9 +634,26 @@ app.post('/api/cashfree/create-order', async (req: Request, res: Response) => {
       return;
     }
 
+    const createdOrderId = String(cfData.order_id || orderId);
+    const nowIso = new Date().toISOString();
+    const orders = loadCashfreeOrders();
+    orders[createdOrderId] = {
+      orderId: createdOrderId,
+      customerId,
+      expectedAmount: amount,
+      env,
+      cfOrderId: cfData.cf_order_id ? String(cfData.cf_order_id) : undefined,
+      orderStatus: String(cfData.order_status || 'ACTIVE'),
+      credited: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    saveCashfreeOrders(orders);
+
     res.json({
       configured: true,
-      orderId: cfData.order_id || orderId,
+      orderId: createdOrderId,
+      cfOrderId: cfData.cf_order_id ? String(cfData.cf_order_id) : '',
       paymentSessionId: cfData.payment_session_id,
       orderStatus: cfData.order_status,
       amount,
@@ -504,19 +691,24 @@ app.post('/api/cashfree/verify-order', async (req: Request, res: Response) => {
       return;
     }
 
+    const effectiveEnv = detectCashfreeKeyEnv(appId, secretKey);
+    const baseUrl = getCashfreeBaseUrl(effectiveEnv);
+    const headers = {
+      Accept: 'application/json',
+      'x-api-version': '2023-08-01',
+      'x-client-id': appId,
+      'x-client-secret': secretKey,
+    };
+
     const cfRes = await fetch(
-      `${getCashfreeBaseUrl(env)}/orders/${encodeURIComponent(orderId)}`,
-      {
-        method: 'GET',
-        headers: {
-          'x-api-version': '2023-08-01',
-          'x-client-id': appId,
-          'x-client-secret': secretKey,
-        },
-      }
+      `${baseUrl}/orders/${encodeURIComponent(orderId)}`,
+      { method: 'GET', headers }
     );
 
-    const cfData = (await cfRes.json()) as Record<string, unknown>;
+    const cfData = (await cfRes.json().catch(() => ({}))) as Record<
+      string,
+      unknown
+    >;
     if (!cfRes.ok) {
       res.status(cfRes.status).json({
         verified: false,
@@ -528,14 +720,82 @@ app.post('/api/cashfree/verify-order', async (req: Request, res: Response) => {
       return;
     }
 
-    const orderStatus = String(cfData.order_status || 'UNKNOWN');
+    // Also inspect /payments to capture UTR / bank_reference and confirm SUCCESS
+    let bankReference = '';
+    let paymentSuccess = false;
+    try {
+      const payRes = await fetch(
+        `${baseUrl}/orders/${encodeURIComponent(orderId)}/payments`,
+        { method: 'GET', headers }
+      );
+      if (payRes.ok) {
+        const payments = (await payRes.json().catch(() => [])) as Array<
+          Record<string, unknown>
+        >;
+        if (Array.isArray(payments)) {
+          const successTx = payments.find(
+            (p) => String(p.payment_status || '').toUpperCase() === 'SUCCESS'
+          );
+          if (successTx) {
+            paymentSuccess = true;
+            bankReference = String(
+              successTx.bank_reference || successTx.cf_payment_id || ''
+            );
+          }
+        }
+      }
+    } catch {
+      // Keep order-level status as fallback
+    }
+
+    const orderStatus = String(cfData.order_status || 'UNKNOWN').toUpperCase();
+    const orderAmount = Number(cfData.order_amount || 0);
+    const isPaid = orderStatus === 'PAID' || paymentSuccess;
+
+    const orders = loadCashfreeOrders();
+    const tracked = orders[orderId];
+    const amountMatches =
+      !tracked || orderAmount >= Math.max(0, tracked.expectedAmount - 0.01);
+    const verified = Boolean(isPaid && amountMatches);
+
+    let alreadyCredited = false;
+    let newlyCredited = false;
+
+    if (verified) {
+      if (tracked?.credited) {
+        alreadyCredited = true;
+      } else {
+        newlyCredited = true;
+        const nowIso = new Date().toISOString();
+        orders[orderId] = {
+          orderId,
+          customerId: tracked?.customerId || String(
+            (cfData.customer_details as Record<string, unknown> | undefined)
+              ?.customer_id || 'player'
+          ),
+          expectedAmount: tracked?.expectedAmount || orderAmount,
+          env: effectiveEnv,
+          cfOrderId: String(cfData.cf_order_id || tracked?.cfOrderId || ''),
+          orderStatus: 'PAID',
+          credited: true,
+          bankReference: bankReference || tracked?.bankReference || '',
+          createdAt: tracked?.createdAt || nowIso,
+          updatedAt: nowIso,
+        };
+        saveCashfreeOrders(orders);
+      }
+    }
+
     res.json({
       configured: true,
-      verified: orderStatus === 'PAID',
+      verified,
+      newlyCredited,
+      alreadyCredited,
       orderId: String(cfData.order_id || orderId),
       cfOrderId: String(cfData.cf_order_id || ''),
-      orderStatus,
-      orderAmount: Number(cfData.order_amount || 0),
+      orderStatus: isPaid ? 'PAID' : orderStatus,
+      orderAmount,
+      bankReference,
     });
   } catch (err) {
     res.status(500).json({
@@ -544,6 +804,70 @@ app.post('/api/cashfree/verify-order', async (req: Request, res: Response) => {
         err instanceof Error
           ? err.message
           : 'Unexpected error verifying Cashfree order.',
+    });
+  }
+});
+
+app.post('/api/cashfree/webhook', (req: Request, res: Response) => {
+  try {
+    const { secretKey } = getCashfreeCredentials();
+    if (!secretKey) {
+      res.status(503).json({ error: 'Cashfree webhook secret not configured.' });
+      return;
+    }
+
+    const signature = String(req.headers['x-webhook-signature'] || '');
+    const timestamp = String(req.headers['x-webhook-timestamp'] || '');
+    const rawBuf = (req as Request & { rawBody?: Buffer }).rawBody;
+    const rawBody = rawBuf ? rawBuf.toString('utf8') : JSON.stringify(req.body || {});
+
+    if (!signature || !timestamp) {
+      res.status(400).json({ error: 'Missing webhook signature headers.' });
+      return;
+    }
+
+    const expectedSig = crypto
+      .createHmac('sha256', secretKey)
+      .update(`${timestamp}${rawBody}`)
+      .digest('base64');
+
+    const sigBuf = Buffer.from(signature);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      res.status(401).json({ error: 'Invalid webhook signature.' });
+      return;
+    }
+
+    const payload = (req.body || {}) as Record<string, unknown>;
+    const dataObj = (payload.data || {}) as Record<string, unknown>;
+    const orderObj = (dataObj.order || {}) as Record<string, unknown>;
+    const paymentObj = (dataObj.payment || {}) as Record<string, unknown>;
+    const orderId = String(orderObj.order_id || '');
+
+    if (orderId) {
+      const orders = loadCashfreeOrders();
+      const existing = orders[orderId];
+      const paymentStatus = String(paymentObj.payment_status || '').toUpperCase();
+      if (existing) {
+        orders[orderId] = {
+          ...existing,
+          orderStatus: paymentStatus === 'SUCCESS' ? 'PAID' : paymentStatus || existing.orderStatus,
+          bankReference: String(
+            paymentObj.bank_reference ||
+              paymentObj.cf_payment_id ||
+              existing.bankReference ||
+              ''
+          ),
+          updatedAt: new Date().toISOString(),
+        };
+        saveCashfreeOrders(orders);
+      }
+    }
+
+    res.json({ received: true });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Webhook processing failed.',
     });
   }
 });

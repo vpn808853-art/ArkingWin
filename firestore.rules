@@ -16,6 +16,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValid10DigitId(id) {
+      return id is string && id.size() == 10 && id.matches('^[0-9]{10}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -205,7 +209,58 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidMemberAccount(data) {
+      return data.keys().hasAll([
+          'userId10', 'email', 'displayName', 'address', 'city', 'pincode',
+          'salt', 'passHash', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId10', 'email', 'displayName', 'address', 'city', 'pincode',
+          'salt', 'passHash', 'balance', 'totalDeposited', 'totalWithdrawn',
+          'signupMethod', 'lastActiveAt', 'createdAt', 'updatedAt'
+        ])
+        && isValid10DigitId(data.userId10)
+        && data.email is string && data.email.size() <= 120
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.address is string && data.address.size() <= 240
+        && data.city is string && data.city.size() <= 80
+        && data.pincode is string && data.pincode.size() <= 16
+        && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 64
+        && data.passHash is string && data.passHash.size() >= 32 && data.passHash.size() <= 128
+        && (!('balance' in data) || (data.balance is number && data.balance >= 0 && data.balance <= 10000000))
+        && (!('totalDeposited' in data) || (data.totalDeposited is number && data.totalDeposited >= 0))
+        && (!('totalWithdrawn' in data) || (data.totalWithdrawn is number && data.totalWithdrawn >= 0))
+        && (!('signupMethod' in data) || data.signupMethod in ['one_click', 'email'])
+        && (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 40))
+        && data.createdAt is string && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() <= 40;
+    }
+
     // --- Collection Rules ---
+
+    // 10-Digit Member Accounts (Cross-device login & real-time admin traffic; salted hash only, no public list)
+    match /memberAccounts/{userId10} {
+      allow get: if isValid10DigitId(userId10);
+      allow list: if isAdmin();
+      allow create: if isValid10DigitId(userId10)
+        && isValidMemberAccount(incoming())
+        && incoming().userId10 == userId10
+        && (!('balance' in incoming()) || incoming().balance == 0)
+        && (!('totalDeposited' in incoming()) || incoming().totalDeposited == 0)
+        && (!('totalWithdrawn' in incoming()) || incoming().totalWithdrawn == 0);
+      allow update: if isValid10DigitId(userId10)
+        && isValidMemberAccount(incoming())
+        && incoming().userId10 == existing().userId10
+        && incoming().email == existing().email
+        && incoming().salt == existing().salt
+        && incoming().passHash == existing().passHash
+        && incoming().createdAt == existing().createdAt
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'address', 'city', 'pincode', 'lastActiveAt', 'updatedAt']))
+        );
+      allow delete: if isAdmin();
+    }
 
     // Users & Wallets (PII strictly isolated to Owner or Admin)
     match /users/{userId} {
@@ -318,14 +373,16 @@ service cloud.firestore {
     match /deposits/{depositId} {
       allow get: if isValidId(depositId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
-      allow create: if isSignedIn()
-        && isValidId(depositId)
+      allow create: if isValidId(depositId)
         && isValidUpiDeposit(incoming())
         && incoming().depositId == depositId
-        && incoming().userId == request.auth.uid
         && incoming().status == 'pending'
         && incoming().adminNote == ''
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (
+          (isSignedIn() && incoming().userId == request.auth.uid) ||
+          (isValid10DigitId(incoming().userId) && exists(/databases/$(database)/documents/memberAccounts/$(incoming().userId)))
+        );
       allow update: if isAdmin()
         && isValidId(depositId)
         && isValidUpiDeposit(incoming())
@@ -344,16 +401,19 @@ service cloud.firestore {
     match /withdrawals/{withdrawalId} {
       allow get: if isValidId(withdrawalId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
-      allow create: if isSignedIn()
-        && isValidId(withdrawalId)
+      allow create: if isValidId(withdrawalId)
         && isValidUpiWithdrawal(incoming())
         && incoming().withdrawalId == withdrawalId
-        && incoming().userId == request.auth.uid
         && incoming().status == 'pending'
         && incoming().adminNote == ''
         && incoming().createdAt == request.time
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().amount + 0.01
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().amount - 0.01;
+        && (
+          (isSignedIn()
+            && incoming().userId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().amount + 0.01
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().amount - 0.01) ||
+          (isValid10DigitId(incoming().userId) && exists(/databases/$(database)/documents/memberAccounts/$(incoming().userId)))
+        );
       allow update: if isAdmin()
         && isValidId(withdrawalId)
         && isValidUpiWithdrawal(incoming())
@@ -395,9 +455,9 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
     }
 
-    // Payment Gateway & UPI/QR Public Config (Readable by signed-in users, Admin writable only)
+    // Payment Gateway & UPI/QR Public Config (Readable by players, Admin writable only)
     match /appConfig/{configId} {
-      allow get: if isValidId(configId) && isSignedIn();
+      allow get: if configId == 'payment_gateway' || (isValidId(configId) && isSignedIn());
       allow list: if isAdmin();
       allow create, update: if isAdmin()
         && configId == 'payment_gateway'

@@ -23,7 +23,24 @@ import {
   WalletTransaction,
 } from '../types/game';
 import { calculatePayout, round2 } from './gameEngine';
-import { loadSandboxState, saveSandboxState, subscribeSandboxState } from './sandboxStore';
+import {
+  loadSandboxState,
+  SandboxState,
+  saveSandboxState,
+  subscribeSandboxState,
+} from './sandboxStore';
+
+export interface AdminTrafficUser {
+  id: string;
+  displayName: string;
+  email: string;
+  source: 'one_click' | 'email' | 'google';
+  balance: number;
+  totalDeposited: number;
+  totalWithdrawn: number;
+  createdAtMs: number;
+  lastActiveAtMs: number;
+}
 
 function generateId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 8);
@@ -79,7 +96,7 @@ export function subscribeUserBets(
   }
 
   const path = 'bets';
-  const q = query(collection(db, path), where('userId', '==', uid), limit(50));
+  const q = query(collection(db, path), where('userId', '==', uid));
   return onSnapshot(
     q,
     (snap) => {
@@ -211,7 +228,7 @@ export async function placeBetAtomic(params: PlaceBetParams): Promise<BetOrder> 
       balance: newBalance,
       updatedAt: nowIso,
     };
-    state.bets = [bet, ...state.bets].slice(0, 50);
+    state.bets = [bet, ...state.bets];
     state.transactions = [tx, ...state.transactions].slice(0, 50);
     saveSandboxState(state);
     return bet;
@@ -412,4 +429,146 @@ export async function creditSandboxTestFunds(amount: number): Promise<void> {
     ...state.transactions,
   ].slice(0, 50);
   saveSandboxState(state);
+}
+
+export function subscribeMemberRemoteSync(userId10: string): () => void {
+  if (!isFirebaseConfigured || !db || !/^[0-9]{10}$/.test(userId10)) {
+    return () => {};
+  }
+
+  return onSnapshot(
+    doc(db, 'memberAccounts', userId10),
+    (snap) => {
+      if (!snap.exists()) return;
+      const remote = snap.data() as {
+        balance?: number;
+        totalDeposited?: number;
+        totalWithdrawn?: number;
+        displayName?: string;
+        address?: string;
+        city?: string;
+        pincode?: string;
+      };
+      const remoteDeposited = Number(remote.totalDeposited || 0);
+      const state = loadSandboxState() as SandboxState & {
+        syncedRemoteDeposited?: number;
+      };
+      if (state.wallet.uid !== userId10) return;
+
+      const prevSynced = Number(state.syncedRemoteDeposited || 0);
+      if (remoteDeposited > prevSynced) {
+        const delta = round2(remoteDeposited - prevSynced);
+        const nowIso = new Date().toISOString();
+        const nextBalance = round2(state.wallet.balance + delta);
+        state.wallet = {
+          ...state.wallet,
+          balance: nextBalance,
+          totalDeposited: round2(state.wallet.totalDeposited + delta),
+          displayName: remote.displayName || state.wallet.displayName,
+          address: remote.address ?? state.wallet.address,
+          city: remote.city ?? state.wallet.city,
+          pincode: remote.pincode ?? state.wallet.pincode,
+          updatedAt: nowIso,
+        };
+        state.transactions = [
+          {
+            txId: `sync_dep_${Date.now()}`,
+            userId: userId10,
+            type: 'deposit' as const,
+            amount: delta,
+            balanceAfter: nextBalance,
+            referenceId: 'admin_approved',
+            description: 'Approved UPI Deposit',
+            createdAt: nowIso,
+          },
+          ...state.transactions,
+        ].slice(0, 50);
+        state.syncedRemoteDeposited = remoteDeposited;
+        saveSandboxState(state);
+      }
+    },
+    () => {
+      // Ignore transient listener errors for non-admin member sync
+    }
+  );
+}
+
+export function subscribeAdminTrafficUsers(
+  isFirebaseAdmin: boolean,
+  onData: (users: AdminTrafficUser[]) => void
+): () => void {
+  if (!isFirebaseConfigured || !isFirebaseAdmin || !db) {
+    onData([]);
+    return () => {};
+  }
+
+  let memberList: AdminTrafficUser[] = [];
+  let googleList: AdminTrafficUser[] = [];
+
+  const emit = () => {
+    const merged = [...memberList, ...googleList].sort(
+      (a, b) => b.createdAtMs - a.createdAtMs
+    );
+    onData(merged);
+  };
+
+  const unsubMembers = onSnapshot(
+    query(collection(db, 'memberAccounts'), limit(300)),
+    (snap) => {
+      memberList = snap.docs.map((d) => {
+        const raw = d.data() as Record<string, unknown>;
+        const createdMs = toMillis(raw.createdAt);
+        const lastActiveMs = toMillis(raw.lastActiveAt) || createdMs;
+        return {
+          id: String(raw.userId10 || d.id),
+          displayName: String(raw.displayName || 'Player'),
+          email: String(raw.email || ''),
+          source:
+            raw.signupMethod === 'email' || (typeof raw.email === 'string' && raw.email.length > 0)
+              ? 'email'
+              : 'one_click',
+          balance: Number(raw.balance || 0),
+          totalDeposited: Number(raw.totalDeposited || 0),
+          totalWithdrawn: Number(raw.totalWithdrawn || 0),
+          createdAtMs: createdMs,
+          lastActiveAtMs: lastActiveMs,
+        };
+      });
+      emit();
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'memberAccounts');
+    }
+  );
+
+  const unsubUsers = onSnapshot(
+    query(collection(db, 'users'), limit(300)),
+    (snap) => {
+      googleList = snap.docs.map((d) => {
+        const raw = d.data() as Record<string, unknown>;
+        const createdMs = toMillis(raw.createdAt);
+        const updatedMs = toMillis(raw.updatedAt) || createdMs;
+        return {
+          id: String(raw.uid || d.id),
+          displayName: String(raw.displayName || 'Google User'),
+          email: String(raw.email || ''),
+          source: 'google' as const,
+          balance: Number(raw.balance || 0),
+          totalDeposited: Number(raw.totalDeposited || 0),
+          totalWithdrawn: Number(raw.totalWithdrawn || 0),
+          createdAtMs: createdMs,
+          lastActiveAtMs: updatedMs,
+        };
+      });
+      emit();
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'users');
+    }
+  );
+
+  return () => {
+    unsubMembers();
+    unsubUsers();
+  };
 }

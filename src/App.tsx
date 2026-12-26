@@ -16,14 +16,19 @@ import {
   subscribePeriods,
 } from './services/gameEngine';
 import {
+  approveDepositAtomic,
+  creditSandboxCashfreeDeposit,
   getLocalGatewayConfig,
+  submitUpiDeposit,
   subscribePaymentGatewayConfig,
   subscribeUserDeposits,
   subscribeUserWithdrawals,
+  verifyCashfreeOrder,
 } from './services/upiService';
 import {
   placeBetAtomic,
   settleBetAtomic,
+  subscribeMemberRemoteSync,
   subscribeUserBets,
   subscribeUserTransactions,
   subscribeUserWallet,
@@ -54,7 +59,7 @@ import { RecordsTable } from './components/RecordsTable';
 import { RulesModal } from './components/RulesModal';
 import { SettingsPolicyModal } from './components/SettingsPolicyModal';
 import { ToastContainer } from './components/ToastContainer';
-import { UpiModal } from './components/UpiModal';
+import { savePendingCashfreeOrder, UpiModal } from './components/UpiModal';
 import { WalletCard } from './components/WalletCard';
 
 const ZERO_WALLET: UserWallet = {
@@ -177,6 +182,10 @@ function ArkingWinApp() {
     const unsubDeps = subscribeUserDeposits(activeUid, setDeposits);
     const unsubWds = subscribeUserWithdrawals(activeUid, setWithdrawals);
     const unsubTx = subscribeUserTransactions(activeUid, setTransactions);
+    const unsubMemberRemote =
+      !activeUid && memberSession?.userId10
+        ? subscribeMemberRemoteSync(memberSession.userId10)
+        : () => {};
 
     return () => {
       unsubWallet();
@@ -184,6 +193,7 @@ function ArkingWinApp() {
       unsubDeps();
       unsubWds();
       unsubTx();
+      unsubMemberRemote();
     };
   }, [authSession.authReady, activeUid, isSignedOut, memberSession?.userId10]);
 
@@ -204,6 +214,110 @@ function ArkingWinApp() {
       unsubGateway();
     };
   }, [authSession.authReady, activeMode, authSession.user]);
+
+  // Handle Cashfree return_url redirect (?cf_order_id=...&cf_env=...)
+  const handledCfReturnRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!authSession.authReady || isSignedOut || typeof window === 'undefined') {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const cfOrderIdParam = params.get('cf_order_id');
+    if (!cfOrderIdParam || handledCfReturnRef.current === cfOrderIdParam) {
+      return;
+    }
+    handledCfReturnRef.current = cfOrderIdParam;
+    const cfEnvParam =
+      params.get('cf_env') === 'production'
+        ? 'production'
+        : gatewayConfig.cashfreeEnv;
+
+    const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+    window.history.replaceState({}, '', cleanUrl);
+
+    verifyCashfreeOrder({ orderId: cfOrderIdParam, env: cfEnvParam })
+      .then(async (verify) => {
+        if (!verify.verified) {
+          pushToast(
+            'warning',
+            `Cashfree Order: ${verify.orderStatus}`,
+            'Payment was not completed yet.'
+          );
+          return;
+        }
+        savePendingCashfreeOrder(null);
+        if (verify.alreadyCredited && !verify.newlyCredited) {
+          pushToast('info', 'Payment already credited', `Order ${verify.orderId}`);
+          return;
+        }
+
+        const creditAmount = verify.orderAmount;
+        if (!activeUid || activeUid === SANDBOX_UID) {
+          await creditSandboxCashfreeDeposit({
+            amount: creditAmount,
+            orderId: verify.orderId,
+            userId: memberSession?.userId10 || SANDBOX_UID,
+            userEmail:
+              memberSession?.email ||
+              `${memberSession?.userId10 || 'player'}@arkingwin.app`,
+            bankReference: verify.bankReference || verify.cfOrderId,
+          });
+          pushToast(
+            'success',
+            `₹${creditAmount.toFixed(2)} Added via Cashfree`,
+            `Order ${verify.orderId}`
+          );
+          return;
+        }
+
+        const digits = (verify.bankReference || verify.cfOrderId || '').replace(
+          /\D/g,
+          ''
+        );
+        const numericUtr = (digits + String(Date.now()))
+          .slice(-12)
+          .padStart(12, '0');
+        const created = await submitUpiDeposit({
+          uid: activeUid,
+          email: authSession.user?.email || wallet.email,
+          amount: creditAmount,
+          utr: numericUtr,
+          upiId: 'cashfree@pg',
+        });
+        if (authSession.isAdmin) {
+          await approveDepositAtomic(created, true);
+          pushToast(
+            'success',
+            `₹${creditAmount.toFixed(2)} Credited`,
+            `Cashfree Order ${verify.orderId}`
+          );
+        } else {
+          pushToast(
+            'success',
+            'Cashfree Payment Verified',
+            `Order ${verify.orderId} submitted for wallet credit.`
+          );
+        }
+      })
+      .catch((err) => {
+        pushToast(
+          'error',
+          'Cashfree verification failed',
+          err instanceof Error ? err.message : undefined
+        );
+      });
+  }, [
+    authSession.authReady,
+    authSession.isAdmin,
+    authSession.user?.email,
+    activeUid,
+    isSignedOut,
+    memberSession?.userId10,
+    memberSession?.email,
+    wallet.email,
+    gatewayConfig.cashfreeEnv,
+    pushToast,
+  ]);
 
   // Synchronized countdown timer + automatic round transition & bet settlement
   const prevDisplayPeriodRef = useRef<string>(clock.displayPeriod);
@@ -592,6 +706,8 @@ function ArkingWinApp() {
       <UpiModal
         isOpen={upiModalOpen}
         uid={activeUid}
+        memberId={memberSession?.userId10 ?? null}
+        displayName={memberSession?.displayName || wallet.displayName}
         email={memberSession?.email || wallet.email}
         deposits={deposits}
         gatewayConfig={gatewayConfig}

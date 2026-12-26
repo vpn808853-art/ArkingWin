@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Activity,
   ArrowDownLeft,
   ArrowUpRight,
   BarChart3,
@@ -9,15 +10,13 @@ import {
   KeyRound,
   Lock,
   PlusCircle,
-  QrCode,
   RotateCcw,
   Save,
+  Search,
   Settings2,
   ShieldCheck,
   Shuffle,
   SlidersHorizontal,
-  Trash2,
-  Upload,
   Users,
   Wallet,
   X,
@@ -33,19 +32,21 @@ import {
 } from '../services/gameEngine';
 import {
   approveDepositAtomic,
-  buildUpiDeepLink,
   fetchCashfreeStatus,
-  generateUpiQrDataUrl,
   markWithdrawalPaidAtomic,
   rejectDepositAtomic,
   rejectWithdrawalAtomic,
   savePaymentGatewayConfig,
   subscribeAllAdminDeposits,
   subscribeAllAdminWithdrawals,
+  testCashfreeConnection,
 } from '../services/upiService';
 import {
+  AdminTrafficUser,
   creditSandboxTestFunds,
+  subscribeAdminTrafficUsers,
   subscribePeriodBetsForAdmin,
+  toMillis,
 } from '../services/walletService';
 import {
   BetOrder,
@@ -53,7 +54,6 @@ import {
   ColorChoice,
   GameMode,
   GameSettings,
-  GatewayMode,
   PaymentGatewayConfig,
   RngMode,
   ToastKind,
@@ -73,7 +73,7 @@ interface AdminPanelProps {
   onToast: (kind: ToastKind, title: string, description?: string) => void;
 }
 
-type AdminTab = 'round' | 'payments' | 'gateway' | 'settings';
+type AdminTab = 'round' | 'traffic' | 'payments' | 'gateway' | 'settings';
 
 const ADMIN_PIN = '1234';
 
@@ -99,45 +99,6 @@ function getDigitAccentClasses(num: number, selected: boolean): string {
   return 'bg-rose-50/70 text-rose-900 border-rose-200 hover:bg-rose-100/70';
 }
 
-async function compressQrImageFile(file: File): Promise<string> {
-  if (!/^image\/(png|jpeg|jpg|webp)$/i.test(file.type)) {
-    throw new Error('Only PNG, JPG, or WebP QR images are supported.');
-  }
-  const rawUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read image file.'));
-    reader.readAsDataURL(file);
-  });
-
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Invalid image file.'));
-    el.src = rawUrl;
-  });
-
-  const maxSide = 380;
-  const scale = Math.min(1, maxSide / Math.max(img.width || maxSide, img.height || maxSide));
-  const width = Math.max(120, Math.round(img.width * scale));
-  const height = Math.max(120, Math.round(img.height * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas unavailable.');
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, width, height);
-  ctx.drawImage(img, 0, 0, width, height);
-
-  const compressed = canvas.toDataURL('image/jpeg', 0.85);
-  if (compressed.length > 420000) {
-    throw new Error('QR image is too large even after compression.');
-  }
-  return compressed;
-}
-
 export function AdminPanel({
   isOpen,
   uid,
@@ -157,53 +118,38 @@ export function AdminPanel({
   const [periodBets, setPeriodBets] = useState<BetOrder[]>([]);
   const [deposits, setDeposits] = useState<UpiDeposit[]>([]);
   const [withdrawals, setWithdrawals] = useState<UpiWithdrawal[]>([]);
+  const [trafficUsers, setTrafficUsers] = useState<AdminTrafficUser[]>([]);
+  const [trafficSearch, setTrafficSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  // Payment Gateway Editor State
-  const [gwUpiId, setGwUpiId] = useState(gatewayConfig.upiId);
-  const [gwMerchantName, setGwMerchantName] = useState(gatewayConfig.merchantName);
-  const [gwCustomQr, setGwCustomQr] = useState(gatewayConfig.customQrDataUrl);
-  const [gwMode, setGwMode] = useState<GatewayMode>(gatewayConfig.gatewayMode);
+  // Cashfree Payment Gateway State
   const [gwCashfreeEnv, setGwCashfreeEnv] = useState<CashfreeEnv>(gatewayConfig.cashfreeEnv);
-  const [gwPreviewQr, setGwPreviewQr] = useState('');
   const [gwSaving, setGwSaving] = useState(false);
   const [cashfreeServerStatus, setCashfreeServerStatus] = useState<{
     configured: boolean;
     appIdPreview: string | null;
-  }>({ configured: false, appIdPreview: null });
+    detectedEnv?: CashfreeEnv;
+    serverAvailable?: boolean;
+  }>({ configured: false, appIdPreview: null, serverAvailable: true });
+  const [cfTesting, setCfTesting] = useState(false);
+  const [cfTestResult, setCfTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
-    setGwUpiId(gatewayConfig.upiId);
-    setGwMerchantName(gatewayConfig.merchantName);
-    setGwCustomQr(gatewayConfig.customQrDataUrl);
-    setGwMode(gatewayConfig.gatewayMode);
     setGwCashfreeEnv(gatewayConfig.cashfreeEnv);
   }, [gatewayConfig]);
 
   useEffect(() => {
     if (!isOpen || !unlocked || activeTab !== 'gateway') return;
-    fetchCashfreeStatus().then(setCashfreeServerStatus);
+    fetchCashfreeStatus().then((st) => {
+      setCashfreeServerStatus(st);
+      if (st.configured && st.detectedEnv) {
+        setGwCashfreeEnv(st.detectedEnv);
+      }
+    });
   }, [isOpen, unlocked, activeTab]);
-
-  useEffect(() => {
-    if (!isOpen || !unlocked || activeTab !== 'gateway') return;
-    if (gwCustomQr) {
-      setGwPreviewQr(gwCustomQr);
-      return;
-    }
-    let active = true;
-    const link = buildUpiDeepLink(500, 'PREVIEW', gwUpiId, gwMerchantName);
-    generateUpiQrDataUrl(link)
-      .then((url) => {
-        if (active) setGwPreviewQr(url);
-      })
-      .catch(() => {
-        if (active) setGwPreviewQr('');
-      });
-    return () => {
-      active = false;
-    };
-  }, [isOpen, unlocked, activeTab, gwCustomQr, gwUpiId, gwMerchantName]);
 
   useEffect(() => {
     if (!isOpen || !unlocked) return;
@@ -227,9 +173,14 @@ export function AdminPanel({
     if (!isOpen || !unlocked) return;
     const unsubDep = subscribeAllAdminDeposits(isFirebaseAdmin, setDeposits);
     const unsubWd = subscribeAllAdminWithdrawals(isFirebaseAdmin, setWithdrawals);
+    const unsubTraffic = subscribeAdminTrafficUsers(
+      isFirebaseAdmin,
+      setTrafficUsers
+    );
     return () => {
       unsubDep();
       unsubWd();
+      unsubTraffic();
     };
   }, [isOpen, unlocked, isFirebaseAdmin]);
 
@@ -284,6 +235,93 @@ export function AdminPanel({
     };
   }, [periodBets]);
 
+  const trafficMetrics = useMemo(() => {
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+    const last24hMs = Date.now() - 24 * 60 * 60 * 1000;
+
+    let oneClickCount = 0;
+    let emailCount = 0;
+    let googleCount = 0;
+    let todayUsers = 0;
+    let active24h = 0;
+    let totalUserWalletBalance = 0;
+
+    for (const u of trafficUsers) {
+      if (u.source === 'one_click') oneClickCount += 1;
+      else if (u.source === 'email') emailCount += 1;
+      else googleCount += 1;
+      if (u.createdAtMs >= todayMs) todayUsers += 1;
+      if (u.lastActiveAtMs >= last24hMs) active24h += 1;
+      totalUserWalletBalance += u.balance || 0;
+    }
+
+    let approvedDepositAmt = 0;
+    let approvedDepositCount = 0;
+    let pendingDepositAmt = 0;
+    let todayDepositAmt = 0;
+
+    for (const d of deposits) {
+      if (d.status === 'approved') {
+        approvedDepositAmt += d.amount;
+        approvedDepositCount += 1;
+        if (toMillis(d.createdAt) >= todayMs) {
+          todayDepositAmt += d.amount;
+        }
+      } else if (d.status === 'pending') {
+        pendingDepositAmt += d.amount;
+      }
+    }
+
+    let paidWithdrawalAmt = 0;
+    let paidWithdrawalCount = 0;
+    let pendingWithdrawalAmt = 0;
+    let todayWithdrawalAmt = 0;
+
+    for (const w of withdrawals) {
+      if (w.status === 'paid') {
+        paidWithdrawalAmt += w.amount;
+        paidWithdrawalCount += 1;
+        if (toMillis(w.createdAt) >= todayMs) {
+          todayWithdrawalAmt += w.amount;
+        }
+      } else if (w.status === 'pending') {
+        pendingWithdrawalAmt += w.amount;
+      }
+    }
+
+    const q = trafficSearch.trim().toLowerCase();
+    const filteredUsers = q
+      ? trafficUsers.filter(
+          (u) =>
+            u.id.toLowerCase().includes(q) ||
+            u.displayName.toLowerCase().includes(q) ||
+            u.email.toLowerCase().includes(q)
+        )
+      : trafficUsers;
+
+    return {
+      totalUsers: trafficUsers.length,
+      oneClickCount,
+      emailCount,
+      googleCount,
+      todayUsers,
+      active24h,
+      totalUserWalletBalance,
+      approvedDepositAmt,
+      approvedDepositCount,
+      pendingDepositAmt,
+      todayDepositAmt,
+      paidWithdrawalAmt,
+      paidWithdrawalCount,
+      pendingWithdrawalAmt,
+      todayWithdrawalAmt,
+      netFlow: approvedDepositAmt - paidWithdrawalAmt,
+      filteredUsers: filteredUsers.slice(0, 60),
+    };
+  }, [trafficUsers, deposits, withdrawals, trafficSearch]);
+
   const handleUnlock = (e: React.FormEvent) => {
     e.preventDefault();
     if (pin === ADMIN_PIN) {
@@ -329,23 +367,6 @@ export function AdminPanel({
     await handleSetOverride(num);
   };
 
-  const handleQrFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    try {
-      const dataUrl = await compressQrImageFile(file);
-      setGwCustomQr(dataUrl);
-      onToast('success', 'QR image ready', 'Tap Save Gateway Settings to publish.');
-    } catch (err) {
-      onToast(
-        'error',
-        'QR upload failed',
-        err instanceof Error ? err.message : 'Invalid QR file.'
-      );
-    }
-  };
-
   const handleSaveGateway = async (e: React.FormEvent) => {
     e.preventDefault();
     if (gwSaving) return;
@@ -353,10 +374,10 @@ export function AdminPanel({
     try {
       await savePaymentGatewayConfig(
         {
-          upiId: gwUpiId,
-          merchantName: gwMerchantName,
-          customQrDataUrl: gwCustomQr,
-          gatewayMode: gwMode,
+          upiId: gatewayConfig.upiId,
+          merchantName: gatewayConfig.merchantName,
+          customQrDataUrl: '',
+          gatewayMode: 'cashfree',
           cashfreeEnv: gwCashfreeEnv,
         },
         uid,
@@ -364,8 +385,8 @@ export function AdminPanel({
       );
       onToast(
         'success',
-        'Payment Gateway Saved',
-        `Active UPI: ${gwUpiId.trim()} · Mode: ${gwMode.toUpperCase()}`
+        'Cashfree Gateway Saved',
+        `Active Mode: Cashfree Only (${gwCashfreeEnv.toUpperCase()})`
       );
     } catch (err) {
       onToast(
@@ -453,11 +474,11 @@ export function AdminPanel({
               </div>
 
               {unlocked && (
-                <div className="mt-4 grid grid-cols-4 gap-1 bg-white/10 p-1 rounded-xl">
+                <div className="mt-4 grid grid-cols-5 gap-1 bg-white/10 p-1 rounded-xl">
                   <button
                     type="button"
                     onClick={() => setActiveTab('round')}
-                    className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    className={`min-h-[38px] px-1 rounded-lg text-[10px] font-bold flex flex-col items-center justify-center gap-0.5 transition-all ${
                       activeTab === 'round'
                         ? 'bg-white text-slate-950 shadow-sm'
                         : 'text-slate-300 hover:text-white'
@@ -469,8 +490,21 @@ export function AdminPanel({
 
                   <button
                     type="button"
+                    onClick={() => setActiveTab('traffic')}
+                    className={`min-h-[38px] px-1 rounded-lg text-[10px] font-bold flex flex-col items-center justify-center gap-0.5 transition-all ${
+                      activeTab === 'traffic'
+                        ? 'bg-white text-slate-950 shadow-sm'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Activity className="w-3.5 h-3.5 shrink-0" />
+                    <span>Traffic</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setActiveTab('payments')}
-                    className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    className={`min-h-[38px] px-1 rounded-lg text-[10px] font-bold flex flex-col items-center justify-center gap-0.5 transition-all relative ${
                       activeTab === 'payments'
                         ? 'bg-white text-slate-950 shadow-sm'
                         : 'text-slate-300 hover:text-white'
@@ -479,7 +513,7 @@ export function AdminPanel({
                     <Wallet className="w-3.5 h-3.5 shrink-0" />
                     <span>Orders</span>
                     {pendingPaymentsCount > 0 && (
-                      <span className="px-1.5 py-0.5 rounded-md text-[10px] font-mono tabular-nums font-extrabold bg-rose-600 text-white">
+                      <span className="absolute -top-1 -right-0.5 px-1 rounded-full text-[9px] font-mono tabular-nums font-extrabold bg-rose-600 text-white">
                         {pendingPaymentsCount}
                       </span>
                     )}
@@ -488,7 +522,7 @@ export function AdminPanel({
                   <button
                     type="button"
                     onClick={() => setActiveTab('gateway')}
-                    className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    className={`min-h-[38px] px-1 rounded-lg text-[10px] font-bold flex flex-col items-center justify-center gap-0.5 transition-all ${
                       activeTab === 'gateway'
                         ? 'bg-white text-slate-950 shadow-sm'
                         : 'text-slate-300 hover:text-white'
@@ -501,7 +535,7 @@ export function AdminPanel({
                   <button
                     type="button"
                     onClick={() => setActiveTab('settings')}
-                    className={`min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    className={`min-h-[38px] px-1 rounded-lg text-[10px] font-bold flex flex-col items-center justify-center gap-0.5 transition-all ${
                       activeTab === 'settings'
                         ? 'bg-white text-slate-950 shadow-sm'
                         : 'text-slate-300 hover:text-white'
@@ -867,7 +901,222 @@ export function AdminPanel({
                   </div>
                 )}
 
-                {/* TAB 2: PENDING DEPOSITS & WITHDRAWALS */}
+                {/* TAB 2: REAL-TIME TRAFFIC, DEPOSITS & WITHDRAWALS */}
+                {activeTab === 'traffic' && (
+                  <div className="space-y-4">
+                    <div className="rounded-2xl bg-slate-900 text-white p-4 flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                          Real-Time Database Analytics
+                        </p>
+                        <h4 className="text-sm font-extrabold mt-0.5">
+                          Live Traffic, Deposits &amp; Withdrawals
+                        </h4>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/30 text-emerald-300 text-[10px] font-bold">
+                        LIVE SYNC
+                      </span>
+                    </div>
+
+                    {/* 4 KPI Cards */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-xs">
+                        <p className="text-[11px] font-semibold text-slate-500 flex items-center gap-1">
+                          <Users className="w-3.5 h-3.5 text-slate-700" />
+                          <span>Total Traffic (Users)</span>
+                        </p>
+                        <p className="mt-1 text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+                          {trafficMetrics.totalUsers}
+                        </p>
+                        <p className="text-[10px] text-slate-500 mt-1">
+                          1-Click: {trafficMetrics.oneClickCount} · Email:{' '}
+                          {trafficMetrics.emailCount} · Google:{' '}
+                          {trafficMetrics.googleCount}
+                        </p>
+                      </div>
+
+                      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-xs">
+                        <p className="text-[11px] font-semibold text-slate-500">
+                          Active 24h / Today Signups
+                        </p>
+                        <p className="mt-1 text-2xl font-extrabold font-mono tabular-nums text-emerald-700">
+                          {trafficMetrics.active24h}{' '}
+                          <span className="text-sm text-slate-400 font-bold">
+                            / +{trafficMetrics.todayUsers}
+                          </span>
+                        </p>
+                        <p className="text-[10px] text-slate-500 mt-1">
+                          Active in 24h / Joined today
+                        </p>
+                      </div>
+
+                      <div className="bg-emerald-50/80 border border-emerald-200 rounded-2xl p-3.5 shadow-xs">
+                        <p className="text-[11px] font-semibold text-emerald-800 flex items-center gap-1">
+                          <ArrowDownLeft className="w-3.5 h-3.5" />
+                          <span>Total Deposits</span>
+                        </p>
+                        <p className="mt-1 text-xl font-extrabold font-mono tabular-nums text-emerald-950">
+                          ₹
+                          {trafficMetrics.approvedDepositAmt.toLocaleString(
+                            'en-IN',
+                            { maximumFractionDigits: 2 }
+                          )}
+                        </p>
+                        <p className="text-[10px] text-emerald-800 mt-1">
+                          {trafficMetrics.approvedDepositCount} approved ·
+                          Pending: ₹
+                          {trafficMetrics.pendingDepositAmt.toLocaleString(
+                            'en-IN'
+                          )}
+                        </p>
+                      </div>
+
+                      <div className="bg-rose-50/80 border border-rose-200 rounded-2xl p-3.5 shadow-xs">
+                        <p className="text-[11px] font-semibold text-rose-800 flex items-center gap-1">
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                          <span>Total Withdrawals</span>
+                        </p>
+                        <p className="mt-1 text-xl font-extrabold font-mono tabular-nums text-rose-950">
+                          ₹
+                          {trafficMetrics.paidWithdrawalAmt.toLocaleString(
+                            'en-IN',
+                            { maximumFractionDigits: 2 }
+                          )}
+                        </p>
+                        <p className="text-[10px] text-rose-800 mt-1">
+                          {trafficMetrics.paidWithdrawalCount} paid · Pending: ₹
+                          {trafficMetrics.pendingWithdrawalAmt.toLocaleString(
+                            'en-IN'
+                          )}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Today & Net Cashflow Summary */}
+                    <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-2.5">
+                      <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                        Today &amp; Net Summary
+                      </h4>
+                      <div className="grid grid-cols-3 gap-2 text-center">
+                        <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+                          <p className="text-[10px] text-slate-500 font-semibold">
+                            Today Deposit
+                          </p>
+                          <p className="text-sm font-extrabold font-mono tabular-nums text-emerald-700 mt-0.5">
+                            ₹
+                            {trafficMetrics.todayDepositAmt.toLocaleString(
+                              'en-IN'
+                            )}
+                          </p>
+                        </div>
+                        <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+                          <p className="text-[10px] text-slate-500 font-semibold">
+                            Today Withdraw
+                          </p>
+                          <p className="text-sm font-extrabold font-mono tabular-nums text-rose-600 mt-0.5">
+                            ₹
+                            {trafficMetrics.todayWithdrawalAmt.toLocaleString(
+                              'en-IN'
+                            )}
+                          </p>
+                        </div>
+                        <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5">
+                          <p className="text-[10px] text-slate-500 font-semibold">
+                            Net Flow
+                          </p>
+                          <p
+                            className={`text-sm font-extrabold font-mono tabular-nums mt-0.5 ${
+                              trafficMetrics.netFlow >= 0
+                                ? 'text-emerald-700'
+                                : 'text-rose-600'
+                            }`}
+                          >
+                            ₹
+                            {trafficMetrics.netFlow.toLocaleString('en-IN')}
+                          </p>
+                        </div>
+                      </div>
+                    </section>
+
+                    {/* Live Registered Users Directory */}
+                    <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="text-sm font-extrabold text-slate-900">
+                          Registered Users ({trafficMetrics.totalUsers})
+                        </h4>
+                        <span className="text-[11px] font-mono font-bold text-slate-500">
+                          Balances: ₹
+                          {trafficMetrics.totalUserWalletBalance.toLocaleString(
+                            'en-IN'
+                          )}
+                        </span>
+                      </div>
+
+                      <div className="relative">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={trafficSearch}
+                          onChange={(e) => setTrafficSearch(e.target.value)}
+                          placeholder="Search by 10-digit ID, name, or email"
+                          className="w-full min-h-[40px] pl-9 pr-3 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900 text-xs"
+                        />
+                      </div>
+
+                      {trafficMetrics.filteredUsers.length === 0 ? (
+                        <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 py-6 text-center text-xs text-slate-500">
+                          No users found in Firestore yet.
+                        </div>
+                      ) : (
+                        <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
+                          {trafficMetrics.filteredUsers.map((u) => (
+                            <div
+                              key={`${u.source}_${u.id}`}
+                              className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <p className="text-xs font-bold text-slate-900 truncate">
+                                    {u.displayName}
+                                  </p>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                      u.source === 'one_click'
+                                        ? 'bg-indigo-100 text-indigo-800'
+                                        : u.source === 'email'
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : 'bg-amber-100 text-amber-800'
+                                    }`}
+                                  >
+                                    {u.source === 'one_click'
+                                      ? '1-Click'
+                                      : u.source === 'email'
+                                        ? 'Email ID'
+                                        : 'Google'}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] font-mono text-slate-600 truncate mt-0.5">
+                                  {u.id}
+                                  {u.email ? ` · ${u.email}` : ''}
+                                </p>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <p className="text-xs font-extrabold font-mono tabular-nums text-slate-900">
+                                  ₹{u.balance.toFixed(2)}
+                                </p>
+                                <p className="text-[10px] text-slate-500 font-mono">
+                                  Dep ₹{u.totalDeposited}
+                                </p>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                )}
+
+                {/* TAB 3: PENDING DEPOSITS & WITHDRAWALS */}
                 {activeTab === 'payments' && (
                   <div className="space-y-4">
                     <div className="grid grid-cols-2 gap-3">
@@ -893,7 +1142,7 @@ export function AdminPanel({
 
                     <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3">
                       <h4 className="text-sm font-extrabold text-slate-900">
-                        UPI &amp; Cashfree Deposits ({pendingDeposits.length})
+                        Cashfree Deposits ({pendingDeposits.length})
                       </h4>
                       {pendingDeposits.length === 0 ? (
                         <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 py-6 text-center text-xs text-slate-500">
@@ -1050,153 +1299,30 @@ export function AdminPanel({
                   </div>
                 )}
 
-                {/* TAB 3: PAYMENT GATEWAY (UPI ID, QR CODE & CASHFREE) */}
+                {/* TAB 3: CASHFREE PAYMENT GATEWAY ONLY */}
                 {activeTab === 'gateway' && (
                   <form onSubmit={handleSaveGateway} className="space-y-4">
-                    {/* Active Payment Method */}
-                    <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3">
-                      <div>
-                        <h4 className="text-sm font-extrabold text-slate-900">
-                          Deposit Gateway Mode
-                        </h4>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Choose which payment methods players see in Recharge
-                        </p>
-                      </div>
-                      <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
-                        {(
-                          [
-                            { id: 'upi_qr', label: 'UPI + QR' },
-                            { id: 'cashfree', label: 'Cashfree' },
-                            { id: 'both', label: 'Both' },
-                          ] as { id: GatewayMode; label: string }[]
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => setGwMode(opt.id)}
-                            className={`min-h-[38px] px-2 rounded-lg text-xs font-bold transition-all ${
-                              gwMode === opt.id
-                                ? 'bg-white text-slate-900 shadow-xs'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </section>
-
-                    {/* UPI ID & Custom QR Code */}
-                    <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-4">
-                      <div className="flex items-center gap-2">
-                        <QrCode className="w-4 h-4 text-emerald-600" />
-                        <h4 className="text-sm font-extrabold text-slate-900">
-                          UPI ID &amp; Merchant QR Code
-                        </h4>
-                      </div>
-
-                      <div className="space-y-3">
-                        <div>
-                          <label
-                            htmlFor="gw-merchant-name"
-                            className="block text-xs font-semibold text-slate-700 mb-1"
-                          >
-                            Merchant Display Name
-                          </label>
-                          <input
-                            id="gw-merchant-name"
-                            type="text"
-                            maxLength={80}
-                            value={gwMerchantName}
-                            onChange={(e) => setGwMerchantName(e.target.value)}
-                            placeholder="ArkingWin Wallet"
-                            className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-slate-900 focus:outline-none text-sm font-medium text-slate-900"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="gw-upi-id"
-                            className="block text-xs font-semibold text-slate-700 mb-1"
-                          >
-                            Merchant UPI ID
-                          </label>
-                          <input
-                            id="gw-upi-id"
-                            type="text"
-                            maxLength={100}
-                            value={gwUpiId}
-                            onChange={(e) => setGwUpiId(e.target.value)}
-                            placeholder="merchant@okaxis"
-                            className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-slate-900 focus:outline-none text-sm font-mono font-semibold text-slate-900"
-                          />
-                        </div>
-                      </div>
-
-                      {/* QR Upload & Preview */}
-                      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex items-center gap-3.5">
-                        <div className="w-24 h-24 rounded-xl bg-white border border-slate-200 p-1.5 flex items-center justify-center shrink-0 overflow-hidden">
-                          {gwPreviewQr ? (
-                            <img
-                              src={gwPreviewQr}
-                              alt="Merchant QR Preview"
-                              className="w-full h-full object-contain"
-                            />
-                          ) : (
-                            <QrCode className="w-8 h-8 text-slate-300" />
-                          )}
-                        </div>
-                        <div className="flex-1 min-w-0 space-y-2">
-                          <p className="text-xs font-bold text-slate-900">
-                            {gwCustomQr
-                              ? 'Custom Uploaded QR Active'
-                              : 'Auto QR from UPI ID'}
-                          </p>
-                          <p className="text-[11px] text-slate-500 leading-snug">
-                            Upload your PhonePe / GPay / Paytm QR image or let
-                            the app generate one automatically.
-                          </p>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <label className="min-h-[34px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors">
-                              <Upload className="w-3.5 h-3.5" />
-                              <span>Upload QR</span>
-                              <input
-                                type="file"
-                                accept="image/png,image/jpeg,image/webp"
-                                onChange={handleQrFileChange}
-                                className="hidden"
-                              />
-                            </label>
-                            {gwCustomQr && (
-                              <button
-                                type="button"
-                                onClick={() => setGwCustomQr('')}
-                                className="min-h-[34px] px-2.5 rounded-lg border border-rose-200 bg-white text-rose-700 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                <span>Auto QR</span>
-                              </button>
-                            )}
+                    {/* Active Deposit Method Banner */}
+                    <section className="rounded-2xl bg-gradient-to-br from-violet-950 via-slate-900 to-slate-950 text-white p-4 shadow-sm space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-violet-500/20 border border-violet-400/30 text-violet-300 flex items-center justify-center shrink-0">
+                            <CreditCard className="w-4 h-4" />
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-bold uppercase tracking-wider text-violet-300">
+                              Active Deposit Gateway
+                            </p>
+                            <h4 className="text-sm font-extrabold">
+                              Cashfree Payment Gateway
+                            </h4>
                           </div>
                         </div>
-                      </div>
-                    </section>
-
-                    {/* Cashfree Payment Gateway */}
-                    <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <CreditCard className="w-4 h-4 text-violet-600" />
-                          <h4 className="text-sm font-extrabold text-slate-900">
-                            Cashfree Payment Gateway
-                          </h4>
-                        </div>
                         <span
-                          className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                          className={`text-[10px] font-bold px-2.5 py-1 rounded-lg border ${
                             cashfreeServerStatus.configured
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : 'bg-amber-50 text-amber-800 border border-amber-200'
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30'
+                              : 'bg-amber-500/20 text-amber-200 border-amber-400/30'
                           }`}
                         >
                           {cashfreeServerStatus.configured
@@ -1204,9 +1330,15 @@ export function AdminPanel({
                             : 'Secrets Required'}
                         </span>
                       </div>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        Players see only <strong>Cashfree Checkout</strong> (UPI Intent, GPay, PhonePe, Paytm, Cards &amp; NetBanking) on Recharge.
+                      </p>
+                    </section>
 
+                    {/* Cashfree Environment & API Check */}
+                    <section className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-4">
                       <div>
-                        <p className="text-xs font-semibold text-slate-700 mb-1.5">
+                        <p className="text-xs font-bold text-slate-800 mb-1.5">
                           Cashfree Environment
                         </p>
                         <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl">
@@ -1219,8 +1351,11 @@ export function AdminPanel({
                             <button
                               key={env.id}
                               type="button"
-                              onClick={() => setGwCashfreeEnv(env.id)}
-                              className={`min-h-[38px] px-2 rounded-lg text-xs font-bold transition-all ${
+                              onClick={() => {
+                                setGwCashfreeEnv(env.id);
+                                setCfTestResult(null);
+                              }}
+                              className={`min-h-[40px] px-2 rounded-lg text-xs font-bold transition-all ${
                                 gwCashfreeEnv === env.id
                                   ? 'bg-white text-slate-900 shadow-xs'
                                   : 'text-slate-600 hover:text-slate-900'
@@ -1232,6 +1367,68 @@ export function AdminPanel({
                         </div>
                       </div>
 
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={cfTesting}
+                          onClick={async () => {
+                            setCfTesting(true);
+                            try {
+                              const res = await testCashfreeConnection(gwCashfreeEnv);
+                              setCfTestResult({ ok: res.ok, message: res.message });
+                              onToast(
+                                res.ok ? 'success' : 'warning',
+                                res.ok ? 'Cashfree API Verified' : 'Cashfree Check',
+                                res.message
+                              );
+                            } finally {
+                              setCfTesting(false);
+                            }
+                          }}
+                          className="w-full min-h-[42px] px-3 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+                        >
+                          {cfTesting
+                            ? 'Testing Cashfree Connection...'
+                            : `Test Cashfree API (${gwCashfreeEnv.toUpperCase()})`}
+                        </button>
+                      </div>
+
+                      {cfTestResult && (
+                        <div
+                          className={`rounded-xl border p-3 text-xs font-medium ${
+                            cfTestResult.ok
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-rose-50 border-rose-200 text-rose-900'
+                          }`}
+                        >
+                          {cfTestResult.message}
+                        </div>
+                      )}
+
+                      {typeof window !== 'undefined' && (
+                        <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5">
+                          <p className="text-[11px] font-bold text-slate-700">
+                            Cashfree Webhook URL (Dashboard &rarr; Developers &rarr; Webhooks)
+                          </p>
+                          <div className="flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5">
+                            <span className="text-[11px] font-mono text-slate-700 truncate">
+                              {`${window.location.origin}/api/cashfree/webhook`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const url = `${window.location.origin}/api/cashfree/webhook`;
+                                await navigator.clipboard.writeText(url).catch(() => {});
+                                onToast('success', 'Webhook URL copied');
+                              }}
+                              className="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-[10px] font-bold text-slate-800 shrink-0"
+                            >
+                              Copy
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 text-[11px] text-slate-600 leading-relaxed">
                         For security, add{' '}
                         <span className="font-mono font-bold text-slate-800">
@@ -1241,8 +1438,7 @@ export function AdminPanel({
                         <span className="font-mono font-bold text-slate-800">
                           CASHFREE_SECRET_KEY
                         </span>{' '}
-                        in AI Studio <strong>Secrets</strong>. Keys stay
-                        strictly on the backend server.
+                        in AI Studio <strong>Secrets</strong>. Keys stay strictly on the backend server.
                       </div>
                     </section>
 
@@ -1253,7 +1449,7 @@ export function AdminPanel({
                     >
                       <Save className="w-4 h-4" />
                       <span>
-                        {gwSaving ? 'Saving Gateway...' : 'Save Gateway Settings'}
+                        {gwSaving ? 'Saving Cashfree Settings...' : 'Save Cashfree Settings'}
                       </span>
                     </button>
                   </form>

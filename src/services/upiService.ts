@@ -49,8 +49,8 @@ export const DEFAULT_GATEWAY_CONFIG: PaymentGatewayConfig = {
   upiId: MERCHANT_UPI_ID,
   merchantName: MERCHANT_NAME,
   customQrDataUrl: '',
-  gatewayMode: 'both',
-  cashfreeEnv: 'sandbox',
+  gatewayMode: 'cashfree',
+  cashfreeEnv: 'production',
 };
 
 type GatewayListener = (cfg: PaymentGatewayConfig) => void;
@@ -74,14 +74,9 @@ export function getLocalGatewayConfig(): PaymentGatewayConfig {
     const raw = localStorage.getItem(GATEWAY_STORAGE_KEY);
     if (!raw) return DEFAULT_GATEWAY_CONFIG;
     const parsed = JSON.parse(raw) as Partial<PaymentGatewayConfig>;
-    const gatewayMode: GatewayMode =
-      parsed.gatewayMode === 'upi_qr' ||
-      parsed.gatewayMode === 'cashfree' ||
-      parsed.gatewayMode === 'both'
-        ? parsed.gatewayMode
-        : DEFAULT_GATEWAY_CONFIG.gatewayMode;
+    const gatewayMode: GatewayMode = 'cashfree';
     const cashfreeEnv: CashfreeEnv =
-      parsed.cashfreeEnv === 'production' ? 'production' : 'sandbox';
+      parsed.cashfreeEnv === 'sandbox' ? 'sandbox' : 'production';
     const upiId =
       typeof parsed.upiId === 'string' && isValidUpiHandle(parsed.upiId)
         ? parsed.upiId.trim()
@@ -119,13 +114,13 @@ function saveLocalGatewayConfig(cfg: PaymentGatewayConfig): void {
 }
 
 export function subscribePaymentGatewayConfig(
-  isFirebaseUser: boolean,
+  _isFirebaseUser: boolean,
   onData: (cfg: PaymentGatewayConfig) => void
 ): () => void {
   gatewayListeners.add(onData);
   onData(getLocalGatewayConfig());
 
-  if (!isFirebaseConfigured || !isFirebaseUser || !db) {
+  if (!isFirebaseConfigured || !db) {
     return () => {
       gatewayListeners.delete(onData);
     };
@@ -146,14 +141,9 @@ export function subscribePaymentGatewayConfig(
           customQrDataUrl: isValidCustomQrUrl(data.customQrDataUrl || '')
             ? data.customQrDataUrl || ''
             : '',
-          gatewayMode:
-            data.gatewayMode === 'upi_qr' ||
-            data.gatewayMode === 'cashfree' ||
-            data.gatewayMode === 'both'
-              ? data.gatewayMode
-              : 'both',
+          gatewayMode: 'cashfree',
           cashfreeEnv:
-            data.cashfreeEnv === 'production' ? 'production' : 'sandbox',
+            data.cashfreeEnv === 'sandbox' ? 'sandbox' : 'production',
         };
         saveLocalGatewayConfig(normalized);
         onData(normalized);
@@ -193,7 +183,7 @@ export async function savePaymentGatewayConfig(
     upiId: cleanUpi,
     merchantName: cleanName,
     customQrDataUrl: input.customQrDataUrl,
-    gatewayMode: input.gatewayMode,
+    gatewayMode: 'cashfree',
     cashfreeEnv: input.cashfreeEnv,
   };
 
@@ -248,32 +238,102 @@ export async function generateUpiQrDataUrl(upiDeepLink: string): Promise<string>
   });
 }
 
+async function parseJsonSafe(
+  res: Response
+): Promise<Record<string, unknown> | null> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    return null;
+  }
+  try {
+    const text = await res.text();
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchCashfreeStatus(): Promise<{
   configured: boolean;
   appIdPreview: string | null;
+  detectedEnv?: CashfreeEnv;
+  serverAvailable: boolean;
 }> {
   try {
     const res = await fetch('/api/cashfree/status');
-    if (!res.ok) return { configured: false, appIdPreview: null };
-    return (await res.json()) as {
-      configured: boolean;
-      appIdPreview: string | null;
+    const data = await parseJsonSafe(res);
+    if (!res.ok || !data) {
+      return { configured: false, appIdPreview: null, serverAvailable: false };
+    }
+    return {
+      configured: Boolean(data.configured),
+      appIdPreview:
+        typeof data.appIdPreview === 'string' ? data.appIdPreview : null,
+      detectedEnv:
+        data.detectedEnv === 'production'
+          ? 'production'
+          : data.detectedEnv === 'sandbox'
+            ? 'sandbox'
+            : undefined,
+      serverAvailable: Boolean(data.serverAvailable ?? true),
     };
   } catch {
-    return { configured: false, appIdPreview: null };
+    return { configured: false, appIdPreview: null, serverAvailable: false };
+  }
+}
+
+export async function testCashfreeConnection(env: CashfreeEnv): Promise<{
+  ok: boolean;
+  configured: boolean;
+  message: string;
+}> {
+  try {
+    const res = await fetch('/api/cashfree/test-connection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ env }),
+    });
+    const data = await parseJsonSafe(res);
+    if (!data) {
+      return {
+        ok: false,
+        configured: false,
+        message: 'Cashfree backend route is unavailable on this host.',
+      };
+    }
+    return {
+      ok: Boolean(data.ok),
+      configured: Boolean(data.configured),
+      message:
+        typeof data.message === 'string'
+          ? data.message
+          : 'Connection check finished.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      configured: false,
+      message:
+        err instanceof Error ? err.message : 'Failed to test Cashfree API.',
+    };
   }
 }
 
 export async function createCashfreeOrder(params: {
   amount: number;
   customerId: string;
+  customerName?: string;
   customerEmail: string;
+  customerPhone?: string;
   env: CashfreeEnv;
 }): Promise<{
   configured: boolean;
   orderId: string;
+  cfOrderId?: string;
   paymentSessionId?: string;
   orderStatus?: string;
+  env: CashfreeEnv;
   message?: string;
 }> {
   const res = await fetch('/api/cashfree/create-order', {
@@ -281,7 +341,15 @@ export async function createCashfreeOrder(params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = (await res.json()) as Record<string, unknown>;
+  const data = await parseJsonSafe(res);
+  if (!data) {
+    return {
+      configured: false,
+      orderId: generateId('cf'),
+      env: params.env,
+      message: 'Cashfree backend is unavailable on this host. Please use UPI QR.',
+    };
+  }
   if (!res.ok) {
     throw new Error(
       typeof data.error === 'string'
@@ -292,12 +360,15 @@ export async function createCashfreeOrder(params: {
   return {
     configured: Boolean(data.configured),
     orderId: String(data.orderId || generateId('cf')),
+    cfOrderId:
+      typeof data.cfOrderId === 'string' ? data.cfOrderId : undefined,
     paymentSessionId:
       typeof data.paymentSessionId === 'string'
         ? data.paymentSessionId
         : undefined,
     orderStatus:
       typeof data.orderStatus === 'string' ? data.orderStatus : undefined,
+    env: data.env === 'production' ? 'production' : data.env === 'sandbox' ? 'sandbox' : params.env,
     message: typeof data.message === 'string' ? data.message : undefined,
   };
 }
@@ -307,17 +378,23 @@ export async function verifyCashfreeOrder(params: {
   env: CashfreeEnv;
 }): Promise<{
   verified: boolean;
+  newlyCredited: boolean;
+  alreadyCredited: boolean;
   orderId: string;
   orderStatus: string;
   orderAmount: number;
   cfOrderId: string;
+  bankReference: string;
 }> {
   const res = await fetch('/api/cashfree/verify-order', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = (await res.json()) as Record<string, unknown>;
+  const data = await parseJsonSafe(res);
+  if (!data) {
+    throw new Error('Cashfree verification route is unavailable on this host.');
+  }
   if (!res.ok) {
     throw new Error(
       typeof data.error === 'string'
@@ -327,32 +404,57 @@ export async function verifyCashfreeOrder(params: {
   }
   return {
     verified: Boolean(data.verified),
+    newlyCredited: Boolean(data.newlyCredited ?? data.verified),
+    alreadyCredited: Boolean(data.alreadyCredited),
     orderId: String(data.orderId || params.orderId),
     orderStatus: String(data.orderStatus || 'UNKNOWN'),
     orderAmount: Number(data.orderAmount || 0),
     cfOrderId: String(data.cfOrderId || ''),
+    bankReference: String(data.bankReference || ''),
   };
+}
+
+function to12DigitCashfreeRef(rawRef?: string): string {
+  const digits = (rawRef || '').replace(/\D/g, '');
+  if (digits.length >= 12) return digits.slice(-12);
+  return (digits + String(Date.now())).slice(-12).padStart(12, '0');
 }
 
 export async function creditSandboxCashfreeDeposit(params: {
   amount: number;
   orderId: string;
+  userId?: string;
+  userEmail?: string;
+  bankReference?: string;
+  isDemo?: boolean;
 }): Promise<UpiDeposit> {
   const state = loadSandboxState();
+  const existing = state.deposits.find(
+    (d) =>
+      d.adminNote.includes(params.orderId) && d.status === 'approved'
+  );
+  if (existing) {
+    return existing;
+  }
+
   const nowIso = new Date().toISOString();
   const depositId = generateId('dep_cf');
-  const numericRef = String(Date.now()).slice(-12);
+  const numericRef = to12DigitCashfreeRef(params.bankReference);
+  const targetUserId = params.userId || state.wallet.uid || SANDBOX_UID;
   const newBalance = round2(state.wallet.balance + params.amount);
 
   const deposit: UpiDeposit = {
     depositId,
-    userId: SANDBOX_UID,
-    userEmail: state.wallet.email || 'demo@arkingwin.local',
+    userId: targetUserId,
+    userEmail:
+      params.userEmail || state.wallet.email || `${targetUserId}@arkingwin.local`,
     amount: params.amount,
     utr: numericRef,
     upiId: 'cashfree@pg',
     status: 'approved',
-    adminNote: `Cashfree Verified (${params.orderId})`,
+    adminNote: params.isDemo
+      ? `Cashfree Sandbox Test (${params.orderId})`
+      : `Cashfree Verified (${params.orderId})`,
     createdAt: nowIso,
     reviewedAt: nowIso,
   };
@@ -367,7 +469,7 @@ export async function creditSandboxCashfreeDeposit(params: {
   state.transactions = [
     {
       txId: generateId('tx_cf'),
-      userId: SANDBOX_UID,
+      userId: targetUserId,
       type: 'deposit' as const,
       amount: params.amount,
       balanceAfter: newBalance,
@@ -436,7 +538,7 @@ export function subscribeAllAdminDeposits(
   }
 
   const path = 'deposits';
-  const q = query(collection(db, path), limit(50));
+  const q = query(collection(db, path), limit(300));
   return onSnapshot(
     q,
     (snap) => {
@@ -459,7 +561,7 @@ export function subscribeAllAdminWithdrawals(
   }
 
   const path = 'withdrawals';
-  const q = query(collection(db, path), limit(50));
+  const q = query(collection(db, path), limit(300));
   return onSnapshot(
     q,
     (snap) => {
@@ -494,12 +596,15 @@ export async function submitUpiDeposit(params: {
       ? params.upiId.trim()
       : getLocalGatewayConfig().upiId;
 
-  // Sandbox Mode
+  // Sandbox / 10-Digit Member Mode
   if (!isFirebaseConfigured || !params.uid || params.uid === SANDBOX_UID || !db) {
     const state = loadSandboxState();
+    const memberId = /^[0-9]{10}$/.test(state.wallet.uid)
+      ? state.wallet.uid
+      : SANDBOX_UID;
     const deposit: UpiDeposit = {
       depositId,
-      userId: SANDBOX_UID,
+      userId: memberId,
       userEmail: params.email || 'demo@arkingwin.local',
       amount: params.amount,
       utr: cleanUtr,
@@ -510,6 +615,24 @@ export async function submitUpiDeposit(params: {
     };
     state.deposits = [deposit, ...state.deposits].slice(0, 50);
     saveSandboxState(state);
+
+    // Sync pending deposit to Firestore so Admin sees real-time deposits from 10-digit users
+    if (isFirebaseConfigured && db && /^[0-9]{10}$/.test(memberId)) {
+      setDoc(doc(db, 'deposits', depositId), {
+        depositId,
+        userId: memberId,
+        userEmail: (params.email || `${memberId}@arkingwin.local`).slice(0, 120),
+        amount: params.amount,
+        utr: cleanUtr,
+        upiId: activeUpiId,
+        status: 'pending',
+        adminNote: '',
+        createdAt: serverTimestamp(),
+      }).catch((err) => {
+        console.warn('Firestore member deposit mirror skipped:', err);
+      });
+    }
+
     return deposit;
   }
 
@@ -552,7 +675,7 @@ export async function requestUpiWithdrawal(params: {
   const withdrawalId = generateId('wd');
   const txId = generateId('tx_wd');
 
-  // Sandbox Mode
+  // Sandbox / 10-Digit Member Mode
   if (!isFirebaseConfigured || !params.uid || params.uid === SANDBOX_UID || !db) {
     const state = loadSandboxState();
     if (state.wallet.balance < params.amount) {
@@ -560,9 +683,12 @@ export async function requestUpiWithdrawal(params: {
     }
     const nowIso = new Date().toISOString();
     const newBalance = round2(state.wallet.balance - params.amount);
+    const memberId = /^[0-9]{10}$/.test(state.wallet.uid)
+      ? state.wallet.uid
+      : SANDBOX_UID;
     const withdrawal: UpiWithdrawal = {
       withdrawalId,
-      userId: SANDBOX_UID,
+      userId: memberId,
       userEmail: params.email || 'demo@arkingwin.local',
       amount: params.amount,
       upiId: cleanUpi,
@@ -581,7 +707,7 @@ export async function requestUpiWithdrawal(params: {
     state.transactions = [
       {
         txId,
-        userId: SANDBOX_UID,
+        userId: memberId,
         type: 'withdraw' as const,
         amount: -params.amount,
         balanceAfter: newBalance,
@@ -592,6 +718,23 @@ export async function requestUpiWithdrawal(params: {
       ...state.transactions,
     ].slice(0, 50);
     saveSandboxState(state);
+
+    // Mirror pending withdrawal to Firestore so Admin sees real-time withdrawals from 10-digit users
+    if (isFirebaseConfigured && db && /^[0-9]{10}$/.test(memberId)) {
+      setDoc(doc(db, 'withdrawals', withdrawalId), {
+        withdrawalId,
+        userId: memberId,
+        userEmail: (params.email || `${memberId}@arkingwin.local`).slice(0, 120),
+        amount: params.amount,
+        upiId: cleanUpi,
+        status: 'pending',
+        adminNote: '',
+        createdAt: serverTimestamp(),
+      }).catch((err) => {
+        console.warn('Firestore member withdrawal mirror skipped:', err);
+      });
+    }
+
     return withdrawal;
   }
 
@@ -694,7 +837,12 @@ export async function approveDepositAtomic(
   }
 
   const depRef = doc(db, 'deposits', deposit.depositId);
-  const userRef = doc(db, 'users', deposit.userId);
+  const isMember10 = /^[0-9]{10}$/.test(deposit.userId);
+  const userRef = doc(
+    db,
+    isMember10 ? 'memberAccounts' : 'users',
+    deposit.userId
+  );
   const txId = `dep_${deposit.depositId}`;
   const txRef = doc(db, 'transactions', txId);
 
@@ -707,9 +855,9 @@ export async function approveDepositAtomic(
 
       const userSnap = await transaction.get(userRef);
       if (!userSnap.exists()) throw new Error('User wallet not found.');
-      const userData = userSnap.data() as UserWallet;
+      const userData = userSnap.data() as Partial<UserWallet>;
 
-      const newBalance = round2(userData.balance + freshDep.amount);
+      const newBalance = round2((userData.balance || 0) + freshDep.amount);
       transaction.update(depRef, {
         status: 'approved',
         adminNote: 'Verified UTR & credited',
@@ -718,7 +866,7 @@ export async function approveDepositAtomic(
       transaction.update(userRef, {
         balance: newBalance,
         totalDeposited: round2((userData.totalDeposited || 0) + freshDep.amount),
-        updatedAt: serverTimestamp(),
+        updatedAt: isMember10 ? new Date().toISOString() : serverTimestamp(),
       });
       transaction.set(txRef, {
         txId,
@@ -839,7 +987,12 @@ export async function rejectWithdrawalAtomic(
   }
 
   const wdRef = doc(db, 'withdrawals', withdrawal.withdrawalId);
-  const userRef = doc(db, 'users', withdrawal.userId);
+  const isMember10 = /^[0-9]{10}$/.test(withdrawal.userId);
+  const userRef = doc(
+    db,
+    isMember10 ? 'memberAccounts' : 'users',
+    withdrawal.userId
+  );
   const txId = `ref_${withdrawal.withdrawalId}`;
   const txRef = doc(db, 'transactions', txId);
 
@@ -852,9 +1005,9 @@ export async function rejectWithdrawalAtomic(
 
       const userSnap = await transaction.get(userRef);
       if (!userSnap.exists()) throw new Error('User wallet not found.');
-      const userData = userSnap.data() as UserWallet;
+      const userData = userSnap.data() as Partial<UserWallet>;
 
-      const newBalance = round2(userData.balance + freshWd.amount);
+      const newBalance = round2((userData.balance || 0) + freshWd.amount);
       transaction.update(wdRef, {
         status: 'rejected',
         adminNote: note.slice(0, 200),
@@ -863,7 +1016,7 @@ export async function rejectWithdrawalAtomic(
       transaction.update(userRef, {
         balance: newBalance,
         totalWithdrawn: Math.max(0, round2((userData.totalWithdrawn || 0) - freshWd.amount)),
-        updatedAt: serverTimestamp(),
+        updatedAt: isMember10 ? new Date().toISOString() : serverTimestamp(),
       });
       transaction.set(txRef, {
         txId,

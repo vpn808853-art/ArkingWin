@@ -72,6 +72,8 @@ export function SettingsPolicyModal({
       if (memberSession && onMemberSessionUpdate) {
         const updated = await updateMemberProfile({
           token: memberSession.token,
+          userId10: memberSession.userId10,
+          email: memberSession.email,
           displayName: cleanName,
           address: address.trim(),
           city: city.trim(),

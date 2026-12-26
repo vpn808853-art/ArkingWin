@@ -1,15 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
-  Check,
   CheckCircle2,
   Clock3,
-  Copy,
   CreditCard,
   ExternalLink,
   History,
   IndianRupee,
-  QrCode,
+  Lock,
+  Phone,
+  RefreshCw,
   ShieldCheck,
   X,
   XCircle,
@@ -17,10 +17,9 @@ import {
 import { SANDBOX_UID } from '../config/firebase';
 import {
   approveDepositAtomic,
-  buildUpiDeepLink,
   createCashfreeOrder,
   creditSandboxCashfreeDeposit,
-  generateUpiQrDataUrl,
+  fetchCashfreeStatus,
   MAX_DEPOSIT,
   MIN_DEPOSIT,
   submitUpiDeposit,
@@ -31,6 +30,8 @@ import { PaymentGatewayConfig, ToastKind, UpiDeposit } from '../types/game';
 interface UpiModalProps {
   isOpen: boolean;
   uid: string | null;
+  memberId?: string | null;
+  displayName?: string;
   email: string;
   deposits: UpiDeposit[];
   gatewayConfig: PaymentGatewayConfig;
@@ -40,6 +41,8 @@ interface UpiModalProps {
 }
 
 const QUICK_AMOUNTS = [100, 300, 500, 1000, 5000];
+const CF_PHONE_KEY = 'arkingwin_cf_phone';
+const CF_PENDING_KEY = 'arkingwin_cf_pending_order';
 
 declare global {
   interface Window {
@@ -47,7 +50,11 @@ declare global {
       checkout: (opts: {
         paymentSessionId: string;
         redirectTarget?: '_modal' | '_self' | '_blank';
-      }) => Promise<{ error?: { message?: string }; paymentDetails?: unknown }>;
+      }) => Promise<{
+        error?: { message?: string };
+        redirect?: boolean;
+        paymentDetails?: unknown;
+      }>;
     };
   }
 }
@@ -55,29 +62,125 @@ declare global {
 async function loadCashfreeSdk(): Promise<void> {
   if (typeof window !== 'undefined' && window.Cashfree) return;
   await new Promise<void>((resolve, reject) => {
-    const existing = document.querySelector('script[data-cashfree-sdk="v3"]');
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[data-cashfree-sdk="v3"]'
+    );
     if (existing) {
-      existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener(
-        'error',
-        () => reject(new Error('Failed to load Cashfree SDK')),
-        { once: true }
-      );
-      return;
+      if (window.Cashfree) {
+        resolve();
+        return;
+      }
+      if (existing.dataset.loaded === 'error') {
+        existing.remove();
+      } else {
+        const timeout = setTimeout(() => {
+          reject(new Error('Cashfree SDK load timed out. Please retry.'));
+        }, 12000);
+        existing.addEventListener(
+          'load',
+          () => {
+            clearTimeout(timeout);
+            if (window.Cashfree) resolve();
+            else reject(new Error('Cashfree SDK initialized without Cashfree object.'));
+          },
+          { once: true }
+        );
+        existing.addEventListener(
+          'error',
+          () => {
+            clearTimeout(timeout);
+            reject(new Error('Failed to load Cashfree SDK.'));
+          },
+          { once: true }
+        );
+        return;
+      }
     }
+
     const script = document.createElement('script');
     script.src = 'https://sdk.cashfree.com/js/v3/cashfree.js';
     script.async = true;
     script.dataset.cashfreeSdk = 'v3';
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error('Failed to load Cashfree SDK'));
+    const timeout = setTimeout(() => {
+      script.dataset.loaded = 'error';
+      reject(new Error('Cashfree SDK timed out. Check internet connection.'));
+    }, 12000);
+    script.onload = () => {
+      clearTimeout(timeout);
+      script.dataset.loaded = 'true';
+      if (window.Cashfree) resolve();
+      else reject(new Error('Cashfree SDK unavailable.'));
+    };
+    script.onerror = () => {
+      clearTimeout(timeout);
+      script.dataset.loaded = 'error';
+      reject(new Error('Failed to load Cashfree SDK.'));
+    };
     document.head.appendChild(script);
   });
+}
+
+function getSavedPhone(): string {
+  try {
+    return localStorage.getItem(CF_PHONE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function savePhone(phone: string): void {
+  try {
+    localStorage.setItem(CF_PHONE_KEY, phone);
+  } catch {
+    // ignore
+  }
+}
+
+export function savePendingCashfreeOrder(data: {
+  orderId: string;
+  amount: number;
+  env: 'sandbox' | 'production';
+} | null): void {
+  try {
+    if (!data) {
+      sessionStorage.removeItem(CF_PENDING_KEY);
+    } else {
+      sessionStorage.setItem(CF_PENDING_KEY, JSON.stringify(data));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function loadPendingCashfreeOrder(): {
+  orderId: string;
+  amount: number;
+  env: 'sandbox' | 'production';
+} | null {
+  try {
+    const raw = sessionStorage.getItem(CF_PENDING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      orderId?: string;
+      amount?: number;
+      env?: string;
+    };
+    if (!parsed?.orderId) return null;
+    return {
+      orderId: parsed.orderId,
+      amount: Number(parsed.amount || 0),
+      env: parsed.env === 'production' ? 'production' : 'sandbox',
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function UpiModal({
   isOpen,
   uid,
+  memberId = null,
+  displayName = 'ArkingWin Player',
   email,
   deposits,
   gatewayConfig,
@@ -86,142 +189,154 @@ export function UpiModal({
   onToast,
 }: UpiModalProps) {
   const [modalTab, setModalTab] = useState<'deposit' | 'history'>('deposit');
-  const [payMethod, setPayMethod] = useState<'upi' | 'cashfree'>(
-    gatewayConfig.gatewayMode === 'cashfree' ? 'cashfree' : 'upi'
-  );
   const [amountStr, setAmountStr] = useState('500');
-  const [utr, setUtr] = useState('');
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [copied, setCopied] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [phoneInput, setPhoneInput] = useState<string>(() => getSavedPhone());
   const [cfBusy, setCfBusy] = useState(false);
-  const [cfMissingKeys, setCfMissingKeys] = useState(false);
-  const [sessionSeed, setSessionSeed] = useState(1);
+  const [cfError, setCfError] = useState<string | null>(null);
+  const [cfStatus, setCfStatus] = useState<{
+    checked: boolean;
+    configured: boolean;
+    detectedEnv?: 'sandbox' | 'production';
+    serverAvailable: boolean;
+  }>({ checked: false, configured: false, serverAvailable: true });
+  const [pendingCfOrder, setPendingCfOrder] = useState<{
+    orderId: string;
+    amount: number;
+    env: 'sandbox' | 'production';
+  } | null>(() => loadPendingCashfreeOrder());
+
+  const effectiveCustomerId = uid || memberId || SANDBOX_UID;
+  const effectiveCfEnv = cfStatus.detectedEnv || gatewayConfig.cashfreeEnv;
 
   useEffect(() => {
     if (isOpen) {
-      setSessionSeed((s) => s + 1);
       setModalTab('deposit');
-      setCfMissingKeys(false);
-      if (gatewayConfig.gatewayMode === 'cashfree') {
-        setPayMethod('cashfree');
-      } else if (gatewayConfig.gatewayMode === 'upi_qr') {
-        setPayMethod('upi');
-      }
+      setCfError(null);
+      setPendingCfOrder(loadPendingCashfreeOrder());
+      fetchCashfreeStatus().then((st) => {
+        setCfStatus({
+          checked: true,
+          configured: st.configured,
+          detectedEnv: st.detectedEnv,
+          serverAvailable: st.serverAvailable,
+        });
+      });
     }
-  }, [isOpen, gatewayConfig.gatewayMode]);
-
-  const refId = useMemo(
-    () => `CW${String(Date.now()).slice(-5)}${sessionSeed}`,
-    [sessionSeed]
-  );
+  }, [isOpen]);
 
   const numericAmount = Math.max(0, Number(amountStr) || 0);
   const validAmount =
     numericAmount >= MIN_DEPOSIT && numericAmount <= MAX_DEPOSIT;
 
-  const activeUpiId = gatewayConfig.upiId;
-  const activeMerchantName = gatewayConfig.merchantName;
-  const customQr = gatewayConfig.customQrDataUrl;
-
-  const upiLink = useMemo(
-    () =>
-      buildUpiDeepLink(
-        validAmount ? numericAmount : MIN_DEPOSIT,
-        refId,
-        activeUpiId,
-        activeMerchantName
-      ),
-    [validAmount, numericAmount, refId, activeUpiId, activeMerchantName]
-  );
-
-  useEffect(() => {
-    if (!isOpen) return;
-    if (customQr) {
-      setQrDataUrl(customQr);
-      return;
-    }
-    let active = true;
-    generateUpiQrDataUrl(upiLink)
-      .then((url) => {
-        if (active) setQrDataUrl(url);
-      })
-      .catch(() => {
-        if (active) setQrDataUrl('');
-      });
-    return () => {
-      active = false;
-    };
-  }, [isOpen, upiLink, customQr]);
-
-  const handleCopyUpi = async () => {
-    try {
-      await navigator.clipboard.writeText(activeUpiId);
-      setCopied(true);
-      onToast('success', 'UPI ID copied', activeUpiId);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      onToast('error', 'Copy failed', 'Please copy the UPI ID manually.');
-    }
-  };
-
-  const handleFillTestUtr = () => {
-    const random12 = String(
-      Math.floor(100000000000 + Math.random() * 899999999999)
-    );
-    setUtr(random12);
-  };
-
-  const handleSubmitUtr = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (submitting) return;
-    if (!validAmount) {
+  const applyVerifiedCashfreeCredit = async (verify: {
+    verified: boolean;
+    newlyCredited: boolean;
+    alreadyCredited: boolean;
+    orderId: string;
+    orderStatus: string;
+    orderAmount: number;
+    cfOrderId: string;
+    bankReference: string;
+  }) => {
+    if (!verify.verified) {
       onToast(
         'warning',
-        'Invalid deposit amount',
-        `Enter an amount between ₹${MIN_DEPOSIT} and ₹${MAX_DEPOSIT.toLocaleString(
-          'en-IN'
-        )}.`
+        `Payment Status: ${verify.orderStatus}`,
+        'Order is not marked PAID yet. Complete payment and tap Verify Status.'
       );
-      return;
-    }
-    if (utr.length !== 12) {
-      onToast(
-        'warning',
-        '12-digit UTR required',
-        'Enter the exact 12-digit UTR reference from your UPI app.'
-      );
-      return;
+      return false;
     }
 
-    setSubmitting(true);
-    try {
-      await submitUpiDeposit({
-        uid,
-        email,
-        amount: numericAmount,
-        utr,
-        upiId: activeUpiId,
+    savePendingCashfreeOrder(null);
+    setPendingCfOrder(null);
+
+    if (verify.alreadyCredited && !verify.newlyCredited) {
+      onToast(
+        'info',
+        'Already Credited',
+        `Order ${verify.orderId} is already in your wallet.`
+      );
+      setModalTab('history');
+      return true;
+    }
+
+    const creditAmount = verify.orderAmount || numericAmount;
+
+    if (!uid || uid === SANDBOX_UID) {
+      await creditSandboxCashfreeDeposit({
+        amount: creditAmount,
+        orderId: verify.orderId,
+        userId: memberId || SANDBOX_UID,
+        userEmail: email || `${memberId || 'player'}@arkingwin.app`,
+        bankReference: verify.bankReference || verify.cfOrderId,
       });
       onToast(
         'success',
-        'Deposit submitted',
-        `₹${numericAmount.toFixed(2)} (UTR ${utr}) sent for Admin approval.`
+        `₹${creditAmount.toFixed(2)} Added via Cashfree`,
+        `Order ${verify.orderId}`
       );
-      setUtr('');
       setModalTab('history');
+      return true;
+    }
+
+    const digits = (verify.bankReference || verify.cfOrderId || '').replace(
+      /\D/g,
+      ''
+    );
+    const numericRef = (digits + String(Date.now())).slice(-12).padStart(12, '0');
+    const created = await submitUpiDeposit({
+      uid,
+      email,
+      amount: creditAmount,
+      utr: numericRef,
+      upiId: 'cashfree@pg',
+    });
+    if (isAdmin) {
+      await approveDepositAtomic(created, true);
+      onToast(
+        'success',
+        `₹${creditAmount.toFixed(2)} Credited`,
+        `Cashfree Order ${verify.orderId}`
+      );
+    } else {
+      onToast(
+        'success',
+        'Cashfree Payment Verified',
+        `Order ${verify.orderId} (Ref ${numericRef}) submitted for wallet credit.`
+      );
+    }
+    setModalTab('history');
+    return true;
+  };
+
+  const handleVerifyPendingOrder = async (orderToVerify?: {
+    orderId: string;
+    amount: number;
+    env: 'sandbox' | 'production';
+  }) => {
+    const target = orderToVerify || pendingCfOrder;
+    if (!target || cfBusy) return;
+    setCfBusy(true);
+    try {
+      const verify = await verifyCashfreeOrder({
+        orderId: target.orderId,
+        env: target.env,
+      });
+      await applyVerifiedCashfreeCredit(verify);
     } catch (err) {
       onToast(
         'error',
-        'Deposit submission failed',
-        err instanceof Error ? err.message : 'Check amount and 12-digit UTR.'
+        'Verification check failed',
+        err instanceof Error ? err.message : 'Unable to verify order.'
       );
     } finally {
-      setSubmitting(false);
+      setCfBusy(false);
     }
   };
 
-  const handleCashfreePay = async () => {
+  const handleCashfreePay = async (
+    redirectTarget: '_modal' | '_self' = '_modal'
+  ) => {
     if (cfBusy) return;
     if (!validAmount) {
       onToast(
@@ -234,113 +349,110 @@ export function UpiModal({
       return;
     }
 
+    const cleanPhone = phoneInput.replace(/\D/g, '');
+    if (cleanPhone && !/^[6-9][0-9]{9}$/.test(cleanPhone)) {
+      onToast(
+        'warning',
+        'Invalid mobile number',
+        'Enter a valid 10-digit Indian mobile number or leave it blank.'
+      );
+      return;
+    }
+    if (cleanPhone) {
+      savePhone(cleanPhone);
+    }
+
     setCfBusy(true);
-    setCfMissingKeys(false);
+    setCfError(null);
     try {
       const order = await createCashfreeOrder({
         amount: numericAmount,
-        customerId: uid || SANDBOX_UID,
-        customerEmail: email || 'player@arkingwin.app',
-        env: gatewayConfig.cashfreeEnv,
+        customerId: effectiveCustomerId,
+        customerName: displayName,
+        customerEmail: email || `${effectiveCustomerId}@arkingwin.app`,
+        customerPhone: cleanPhone || undefined,
+        env: effectiveCfEnv,
       });
 
       if (!order.configured || !order.paymentSessionId) {
-        setCfMissingKeys(true);
+        setCfStatus((prev) => ({ ...prev, checked: true, configured: false }));
         onToast(
           'info',
           'Cashfree keys not configured yet',
-          'Add CASHFREE_APP_ID and CASHFREE_SECRET_KEY in Secrets.'
+          order.message ||
+            'Add CASHFREE_APP_ID and CASHFREE_SECRET_KEY in AI Studio Secrets.'
         );
         return;
       }
+
+      const activeEnv = order.env || effectiveCfEnv;
+      const pendingObj = {
+        orderId: order.orderId,
+        amount: numericAmount,
+        env: activeEnv,
+      };
+      savePendingCashfreeOrder(pendingObj);
+      setPendingCfOrder(pendingObj);
 
       await loadCashfreeSdk();
       if (!window.Cashfree) {
         throw new Error('Cashfree SDK unavailable.');
       }
 
-      const cf = window.Cashfree({ mode: gatewayConfig.cashfreeEnv });
+      const cf = window.Cashfree({ mode: activeEnv });
       const result = await cf.checkout({
         paymentSessionId: order.paymentSessionId,
-        redirectTarget: '_modal',
+        redirectTarget,
       });
 
-      if (result?.error?.message) {
-        onToast('error', 'Cashfree payment cancelled', result.error.message);
+      if (redirectTarget === '_self') {
         return;
       }
 
       const verify = await verifyCashfreeOrder({
         orderId: order.orderId,
-        env: gatewayConfig.cashfreeEnv,
+        env: activeEnv,
       });
 
-      if (!verify.verified) {
+      if (verify.verified) {
+        await applyVerifiedCashfreeCredit(verify);
+      } else if (result?.error?.message) {
         onToast(
-          'warning',
-          `Payment Status: ${verify.orderStatus}`,
-          'Order is not marked PAID yet.'
-        );
-        return;
-      }
-
-      if (!uid || uid === SANDBOX_UID) {
-        await creditSandboxCashfreeDeposit({
-          amount: numericAmount,
-          orderId: verify.orderId,
-        });
-        onToast(
-          'success',
-          `₹${numericAmount.toFixed(2)} Added via Cashfree`,
-          `Order ${verify.orderId}`
-        );
-        setModalTab('history');
-        return;
-      }
-
-      const numericUtr = String(Date.now()).slice(-12);
-      const created = await submitUpiDeposit({
-        uid,
-        email,
-        amount: numericAmount,
-        utr: numericUtr,
-        upiId: 'cashfree@pg',
-      });
-      if (isAdmin) {
-        await approveDepositAtomic(created, true);
-        onToast(
-          'success',
-          `₹${numericAmount.toFixed(2)} Credited`,
-          `Cashfree Order ${verify.orderId}`
+          'error',
+          'Cashfree payment incomplete',
+          `${result.error.message}. If money was deducted, tap Verify Status.`
         );
       } else {
         onToast(
-          'success',
-          'Cashfree Payment Verified',
-          `Order ${verify.orderId} submitted for wallet credit.`
+          'info',
+          `Order Status: ${verify.orderStatus}`,
+          'Tap "Verify Status" once you finish paying.'
         );
       }
-      setModalTab('history');
     } catch (err) {
-      onToast(
-        'error',
-        'Cashfree error',
-        err instanceof Error ? err.message : 'Checkout failed.'
-      );
+      const msg = err instanceof Error ? err.message : 'Checkout failed.';
+      setCfError(msg);
+      onToast('error', 'Cashfree checkout error', msg);
     } finally {
       setCfBusy(false);
     }
   };
 
   const handleSandboxCashfreeTest = async () => {
-    if (cfBusy || !validAmount) return;
+    if (cfBusy || !validAmount || effectiveCfEnv !== 'sandbox') return;
     setCfBusy(true);
     try {
       const orderId = `cf_demo_${Date.now().toString().slice(-6)}`;
-      await creditSandboxCashfreeDeposit({ amount: numericAmount, orderId });
+      await creditSandboxCashfreeDeposit({
+        amount: numericAmount,
+        orderId,
+        userId: memberId || SANDBOX_UID,
+        userEmail: email || `${memberId || 'player'}@arkingwin.app`,
+        isDemo: true,
+      });
       onToast(
         'success',
-        `₹${numericAmount.toFixed(2)} Credited (Sandbox)`,
+        `₹${numericAmount.toFixed(2)} Credited (Sandbox Test)`,
         `Simulated Cashfree Order ${orderId}`
       );
       setModalTab('history');
@@ -348,8 +460,6 @@ export function UpiModal({
       setCfBusy(false);
     }
   };
-
-  const showMethodSwitcher = gatewayConfig.gatewayMode === 'both';
 
   return (
     <AnimatePresence>
@@ -360,7 +470,7 @@ export function UpiModal({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={onClose}
-            className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs"
+            className="fixed inset-0 bg-slate-950/55 backdrop-blur-xs"
           />
 
           <motion.div
@@ -368,19 +478,24 @@ export function UpiModal({
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 40, opacity: 0 }}
             transition={{ duration: 0.2 }}
-            className="relative z-10 w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-xl max-h-[90vh] flex flex-col"
+            className="relative z-10 w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-2xl max-h-[92vh] flex flex-col"
           >
             {/* Header */}
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-violet-600 text-white flex items-center justify-center shadow-xs">
                   <IndianRupee className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-slate-900">
-                    Recharge &amp; Deposit
-                  </h3>
-                  <p className="text-xs text-slate-500">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-base font-extrabold text-slate-900">
+                      Recharge Wallet
+                    </h3>
+                    <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-violet-50 text-violet-700 border border-violet-200">
+                      Cashfree
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
                     Min ₹{MIN_DEPOSIT} · Max ₹
                     {MAX_DEPOSIT.toLocaleString('en-IN')}
                   </p>
@@ -390,18 +505,18 @@ export function UpiModal({
                 type="button"
                 onClick={onClose}
                 aria-label="Close recharge modal"
-                className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:bg-slate-100 flex items-center justify-center"
+                className="min-h-[40px] min-w-[40px] rounded-xl text-slate-500 hover:bg-slate-100 flex items-center justify-center transition-colors"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             {/* Modal Sub-tabs */}
-            <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-50 p-1 gap-1">
+            <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-50 p-1.5 gap-1.5">
               <button
                 type="button"
                 onClick={() => setModalTab('deposit')}
-                className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold transition-all ${
+                className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-bold transition-all ${
                   modalTab === 'deposit'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -412,7 +527,7 @@ export function UpiModal({
               <button
                 type="button"
                 onClick={() => setModalTab('history')}
-                className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center justify-center gap-1.5 ${
+                className={`min-h-[40px] rounded-xl text-xs sm:text-sm font-bold transition-all flex items-center justify-center gap-1.5 ${
                   modalTab === 'history'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -424,42 +539,69 @@ export function UpiModal({
             </div>
 
             {modalTab === 'deposit' ? (
-              <div className="p-5 overflow-y-auto space-y-5">
-                {showMethodSwitcher && (
-                  <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl">
-                    <button
-                      type="button"
-                      onClick={() => setPayMethod('upi')}
-                      className={`min-h-[38px] rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                        payMethod === 'upi'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <QrCode className="w-3.5 h-3.5" />
-                      <span>UPI / QR Scan</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPayMethod('cashfree')}
-                      className={`min-h-[38px] rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                        payMethod === 'cashfree'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <CreditCard className="w-3.5 h-3.5" />
-                      <span>Cashfree Pay</span>
-                    </button>
+              <div className="p-5 overflow-y-auto space-y-4 pb-safe">
+                {/* Cashfree Gateway Hero Card */}
+                <div className="rounded-2xl bg-gradient-to-br from-violet-950 via-slate-900 to-slate-950 text-white p-4 shadow-sm space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <div className="w-8 h-8 rounded-lg bg-violet-500/20 border border-violet-400/30 flex items-center justify-center text-violet-300">
+                        <ShieldCheck className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-violet-300">
+                          Official Payment Partner
+                        </p>
+                        <h4 className="text-sm font-extrabold">
+                          Cashfree Secure Checkout
+                        </h4>
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-bold uppercase px-2.5 py-1 rounded-lg bg-white/10 border border-white/15 text-white">
+                      {effectiveCfEnv}
+                    </span>
                   </div>
-                )}
 
-                {/* Quick Amount Selection */}
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-2">
-                    1. Select or Enter Amount (INR)
-                  </label>
-                  <div className="grid grid-cols-5 gap-2 mb-2.5">
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    UPI Intent (GPay, PhonePe, Paytm) · Debit/Credit Cards · NetBanking
+                  </p>
+
+                  {cfStatus.checked && (
+                    <div className="pt-1 flex items-center gap-1.5 text-[11px] font-semibold">
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          !cfStatus.serverAvailable
+                            ? 'bg-rose-400'
+                            : cfStatus.configured
+                              ? 'bg-emerald-400'
+                              : 'bg-amber-400'
+                        }`}
+                      />
+                      <span className="text-slate-200">
+                        {!cfStatus.serverAvailable
+                          ? 'Backend API unavailable on static host'
+                          : cfStatus.configured
+                            ? `Gateway Connected (${effectiveCfEnv.toUpperCase()})`
+                            : 'Waiting for Cashfree API keys in Secrets'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Step 1: Amount Selector */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="cf-amount-input"
+                      className="text-xs font-bold text-slate-700"
+                    >
+                      1. Select or Enter Amount (INR)
+                    </label>
+                    <span className="text-[11px] font-mono font-semibold text-slate-500">
+                      ₹{MIN_DEPOSIT} – ₹{MAX_DEPOSIT.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-2">
                     {QUICK_AMOUNTS.map((amt) => (
                       <button
                         key={amt}
@@ -467,7 +609,7 @@ export function UpiModal({
                         onClick={() => setAmountStr(String(amt))}
                         className={`min-h-[42px] rounded-xl text-xs font-bold font-mono tabular-nums border transition-all ${
                           numericAmount === amt
-                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            ? 'bg-violet-600 text-white border-violet-600 shadow-xs'
                             : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300'
                         }`}
                       >
@@ -475,181 +617,153 @@ export function UpiModal({
                       </button>
                     ))}
                   </div>
-                  <input
-                    type="number"
-                    min={MIN_DEPOSIT}
-                    max={MAX_DEPOSIT}
-                    step="1"
-                    value={amountStr}
-                    onChange={(e) => setAmountStr(e.target.value)}
-                    placeholder="Enter amount (₹100 - ₹50,000)"
-                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-sm font-mono tabular-nums font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
-                  />
+
+                  <div className="relative">
+                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm font-mono font-bold text-slate-500">
+                      ₹
+                    </span>
+                    <input
+                      id="cf-amount-input"
+                      type="number"
+                      min={MIN_DEPOSIT}
+                      max={MAX_DEPOSIT}
+                      step="1"
+                      value={amountStr}
+                      onChange={(e) => setAmountStr(e.target.value)}
+                      placeholder="Enter amount (100 - 50000)"
+                      className="w-full min-h-[46px] pl-8 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-base font-mono tabular-nums font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-600 focus:bg-white"
+                    />
+                  </div>
                 </div>
 
-                {payMethod === 'upi' ? (
-                  <form onSubmit={handleSubmitUtr} className="space-y-5">
-                    {/* QR & Merchant UPI Box */}
-                    <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 flex flex-col sm:flex-row items-center gap-4">
-                      <div className="w-36 h-36 bg-white border border-slate-200 rounded-xl p-2 flex items-center justify-center shrink-0 overflow-hidden">
-                        {qrDataUrl ? (
-                          <img
-                            src={qrDataUrl}
-                            alt={`UPI QR code for ${activeMerchantName}`}
-                            className="w-full h-full object-contain"
-                          />
-                        ) : (
-                          <QrCode className="w-10 h-10 text-slate-400" />
-                        )}
-                      </div>
+                {/* Step 2: Mobile Number */}
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cf-phone-input"
+                    className="block text-xs font-bold text-slate-700"
+                  >
+                    2. Mobile Number (For UPI App &amp; OTP)
+                  </label>
+                  <div className="relative">
+                    <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="cf-phone-input"
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      value={phoneInput}
+                      onChange={(e) =>
+                        setPhoneInput(
+                          e.target.value.replace(/\D/g, '').slice(0, 10)
+                        )
+                      }
+                      placeholder="10-digit mobile number (e.g. 98XXXXXXXX)"
+                      className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-violet-600 text-sm font-mono font-semibold text-slate-900"
+                    />
+                  </div>
+                </div>
 
-                      <div className="flex-1 min-w-0 w-full space-y-2.5">
-                        <div>
-                          <p className="text-xs text-slate-500 font-medium">
-                            2. Pay ₹{validAmount ? numericAmount : MIN_DEPOSIT} to{' '}
-                            {activeMerchantName}
-                          </p>
-                          <div className="mt-1 flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
-                            <span className="text-xs font-mono font-semibold text-slate-900 truncate">
-                              {activeUpiId}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={handleCopyUpi}
-                              className="min-h-[32px] px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 flex items-center gap-1 shrink-0"
-                            >
-                              {copied ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-600" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                              <span>{copied ? 'Copied' : 'Copy'}</span>
-                            </button>
-                          </div>
-                        </div>
-
-                        <a
-                          href={upiLink}
-                          className="min-h-[44px] w-full px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Open UPI App (GPay / PhonePe / Paytm)</span>
-                        </a>
-                      </div>
-                    </div>
-
-                    {/* 12-Digit UTR Submission */}
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label
-                          htmlFor="utr-input"
-                          className="block text-xs font-semibold text-slate-700"
-                        >
-                          3. Enter 12-Digit UTR / Reference ID
-                        </label>
-                        <div className="flex items-center gap-2">
-                          {!uid && (
-                            <button
-                              type="button"
-                              onClick={handleFillTestUtr}
-                              className="text-[11px] font-semibold text-emerald-700 hover:underline"
-                            >
-                              Fill Test UTR
-                            </button>
-                          )}
-                          <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                            {utr.length}/12
-                          </span>
-                        </div>
-                      </div>
-                      <input
-                        id="utr-input"
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={12}
-                        value={utr}
-                        onChange={(e) =>
-                          setUtr(e.target.value.replace(/\D/g, '').slice(0, 12))
-                        }
-                        placeholder="e.g. 432198765432"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-mono tabular-nums tracking-wider text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                      />
-                    </div>
-
-                    <div className="pb-safe">
-                      <button
-                        type="submit"
-                        disabled={submitting}
-                        className="w-full min-h-[48px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-sm font-bold transition-colors"
-                      >
-                        {submitting
-                          ? 'Submitting UTR...'
-                          : `Submit ₹${validAmount ? numericAmount : 0} Deposit`}
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <div className="space-y-4 pb-safe">
-                    <div className="rounded-2xl border border-violet-200 bg-violet-50/70 p-4 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="flex items-center gap-2 text-sm font-extrabold text-violet-950">
-                          <ShieldCheck className="w-4 h-4 text-violet-700" />
-                          <span>Cashfree Secure Checkout</span>
-                        </span>
-                        <span className="text-[11px] font-bold uppercase px-2 py-0.5 rounded-md bg-white border border-violet-200 text-violet-800">
-                          {gatewayConfig.cashfreeEnv}
-                        </span>
-                      </div>
-                      <p className="text-xs text-violet-900/80 leading-relaxed">
-                        Pay instantly using UPI Intent, GPay, PhonePe, Cards, or
-                        NetBanking via Cashfree Payment Gateway.
+                {/* Pending Order Status Checker */}
+                {pendingCfOrder && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-emerald-950 truncate">
+                        Pending Order: {pendingCfOrder.orderId}
+                      </p>
+                      <p className="text-[11px] text-emerald-800">
+                        ₹{pendingCfOrder.amount} · Paid already? Tap verify.
                       </p>
                     </div>
-
-                    {cfMissingKeys && (
-                      <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 space-y-2 text-xs text-amber-950">
-                        <p className="font-bold">
-                          Cashfree Server Credentials Not Configured
-                        </p>
-                        <p className="leading-relaxed">
-                          Add{' '}
-                          <span className="font-mono font-bold">
-                            CASHFREE_APP_ID
-                          </span>{' '}
-                          and{' '}
-                          <span className="font-mono font-bold">
-                            CASHFREE_SECRET_KEY
-                          </span>{' '}
-                          in AI Studio Secrets to enable live Cashfree checkout.
-                        </p>
-                        {(!uid || uid === SANDBOX_UID) && (
-                          <button
-                            type="button"
-                            disabled={cfBusy || !validAmount}
-                            onClick={handleSandboxCashfreeTest}
-                            className="min-h-[38px] px-3 rounded-lg bg-slate-900 text-white text-xs font-bold"
-                          >
-                            Simulate Cashfree Credit (Sandbox Test)
-                          </button>
-                        )}
-                      </div>
-                    )}
-
                     <button
                       type="button"
-                      disabled={cfBusy || !validAmount}
-                      onClick={handleCashfreePay}
-                      className="w-full min-h-[48px] rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-45 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+                      disabled={cfBusy}
+                      onClick={() => handleVerifyPendingOrder()}
+                      className="min-h-[36px] px-3 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 shrink-0"
                     >
-                      <CreditCard className="w-4 h-4" />
-                      <span>
-                        {cfBusy
-                          ? 'Connecting to Cashfree...'
-                          : `Pay ₹${validAmount ? numericAmount : 0} via Cashfree`}
-                      </span>
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${cfBusy ? 'animate-spin' : ''}`}
+                      />
+                      <span>Verify Status</span>
                     </button>
                   </div>
                 )}
+
+                {/* Missing Secrets Notice + Sandbox Demo Fallback */}
+                {cfStatus.checked && !cfStatus.configured && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 space-y-2.5 text-xs text-amber-950">
+                    <p className="font-bold">Cashfree Server Credentials Not Set</p>
+                    <p className="leading-relaxed">
+                      Add{' '}
+                      <span className="font-mono font-bold">CASHFREE_APP_ID</span>{' '}
+                      and{' '}
+                      <span className="font-mono font-bold">
+                        CASHFREE_SECRET_KEY
+                      </span>{' '}
+                      in AI Studio <strong>Secrets</strong> to open live Cashfree
+                      checkout.
+                    </p>
+                    {effectiveCfEnv === 'sandbox' &&
+                      (!uid || uid === SANDBOX_UID) && (
+                        <button
+                          type="button"
+                          disabled={cfBusy || !validAmount}
+                          onClick={handleSandboxCashfreeTest}
+                          className="min-h-[40px] w-full px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors"
+                        >
+                          Simulate Cashfree Credit (Sandbox Test ₹
+                          {validAmount ? numericAmount : 0})
+                        </button>
+                      )}
+                  </div>
+                )}
+
+                {cfError && (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-900 space-y-1">
+                    <p className="font-bold">Cashfree Gateway Notice</p>
+                    <p className="leading-relaxed">{cfError}</p>
+                    {cfError.toLowerCase().includes('not enabled') && (
+                      <p className="text-[11px] text-rose-700 pt-0.5">
+                        Enable live transactions in your Cashfree Merchant
+                        Dashboard (or add Sandbox keys and switch to Sandbox in
+                        Admin &rarr; Gateway).
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Pay Buttons */}
+                <div className="space-y-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={cfBusy || !validAmount}
+                    onClick={() => handleCashfreePay('_modal')}
+                    className="w-full min-h-[50px] rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-45 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm transition-all active:scale-[0.99]"
+                  >
+                    <CreditCard className="w-4 h-4" />
+                    <span>
+                      {cfBusy
+                        ? 'Opening Cashfree Checkout...'
+                        : `Pay ₹${validAmount ? numericAmount : 0} via Cashfree`}
+                    </span>
+                  </button>
+
+                  {cfStatus.configured && (
+                    <button
+                      type="button"
+                      disabled={cfBusy || !validAmount}
+                      onClick={() => handleCashfreePay('_self')}
+                      className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Full-Page Cashfree Checkout</span>
+                    </button>
+                  )}
+
+                  <p className="text-[11px] text-slate-400 flex items-center justify-center gap-1.5 pt-0.5">
+                    <Lock className="w-3 h-3" />
+                    <span>256-bit SSL Encrypted · Instant Wallet Verification</span>
+                  </p>
+                </div>
               </div>
             ) : (
               <div className="p-5 overflow-y-auto space-y-3">
@@ -659,7 +773,7 @@ export function UpiModal({
                       No deposit requests yet
                     </p>
                     <p className="text-xs text-slate-500">
-                      Switch to Deposit Funds to pay via UPI QR or Cashfree.
+                      Switch to Deposit Funds to pay securely via Cashfree.
                     </p>
                   </div>
                 ) : (
@@ -676,7 +790,7 @@ export function UpiModal({
                             ₹{dep.amount.toFixed(2)}
                           </p>
                           <p className="text-xs font-mono tabular-nums text-slate-500 mt-0.5">
-                            UTR: {dep.utr}
+                            Ref: {dep.utr}
                           </p>
                           {dep.adminNote && (
                             <p className="text-[11px] text-slate-500 mt-0.5">
