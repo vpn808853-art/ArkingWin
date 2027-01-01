@@ -50,6 +50,7 @@ export function CoinTossGame({
   const [coinRotation, setCoinRotation] = useState(0);
   const [lastResult, setLastResult] = useState<CoinFlipResult | null>(null);
   const [showHistory, setShowHistory] = useState(false);
+  const preRollIdsRef = useRef<Set<string> | null>(null);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -76,8 +77,16 @@ export function CoinTossGame({
     [bets]
   );
 
+  const visibleCoinBets = useMemo(
+    () =>
+      isFlipping && preRollIdsRef.current
+        ? coinBets.filter((b) => preRollIdsRef.current?.has(b.betId))
+        : coinBets,
+    [coinBets, isFlipping]
+  );
+
   const recentChips = useMemo(() => {
-    return coinBets
+    return visibleCoinBets
       .filter((b) => typeof b.winningNumber === 'number')
       .slice(0, 12)
       .map((b) => ({
@@ -85,7 +94,7 @@ export function CoinTossGame({
         side: numberToCoinSide(b.winningNumber),
         won: b.status === 'won',
       }));
-  }, [coinBets]);
+  }, [visibleCoinBets]);
 
   const insufficientBalance = parsedAmount > 0 && parsedAmount > balance;
   const isAmountInvalid =
@@ -112,6 +121,7 @@ export function CoinTossGame({
       return;
     }
 
+    preRollIdsRef.current = new Set(coinBets.map((b) => b.betId));
     setIsFlipping(true);
     setLastResult(null);
 
@@ -131,6 +141,7 @@ export function CoinTossGame({
       });
 
       timerRef.current = window.setTimeout(() => {
+        preRollIdsRef.current = null;
         setIsFlipping(false);
         setLastResult(result);
         if (result.won) {
@@ -148,6 +159,7 @@ export function CoinTossGame({
         }
       }, 1350);
     } catch (err) {
+      preRollIdsRef.current = null;
       setIsFlipping(false);
       onToast(
         'error',
@@ -390,13 +402,13 @@ export function CoinTossGame({
               <History className="w-3.5 h-3.5 text-amber-300" />
               <span>{recentChips.length > 0 ? 'Last Results' : 'No flips yet'}</span>
             </div>
-            {coinBets.length > 0 && (
+            {visibleCoinBets.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowHistory((v) => !v)}
                 className="text-[11px] font-bold text-emerald-300 hover:text-emerald-200 underline underline-offset-4 cursor-pointer"
               >
-                {showHistory ? 'Hide History' : `My Flips (${coinBets.length})`}
+                {showHistory ? 'Hide History' : `My Flips (${visibleCoinBets.length})`}
               </button>
             )}
           </div>
@@ -419,9 +431,9 @@ export function CoinTossGame({
             </div>
           )}
 
-          {showHistory && coinBets.length > 0 && (
+          {showHistory && visibleCoinBets.length > 0 && (
             <div className="mt-2.5 space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
-              {coinBets.slice(0, 10).map((b) => {
+              {visibleCoinBets.slice(0, 10).map((b) => {
                 const pick = colorToCoinSide(b.selectionValue);
                 const out = numberToCoinSide(b.winningNumber);
                 const won = b.status === 'won';

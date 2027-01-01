@@ -16,10 +16,14 @@ import {
   DICE_MODE,
   DiceChoice,
   DiceRollResult,
+  getDiceSumLabel,
+  getSandboxDicePeriodPriceMap,
   MAX_DICE_BET,
   MIN_DICE_BET,
   playLuckyDiceRoll,
+  subscribeDicePeriodPriceMap,
 } from '../services/luckyDiceService';
+import { SANDBOX_UID } from '../config/firebase';
 import { BetOrder, ToastKind } from '../types/game';
 import { FullscreenGameShell } from './FullscreenGameShell';
 
@@ -101,8 +105,24 @@ export function LuckyDiceGame({
   const [die2, setDie2] = useState(5);
   const [lastResult, setLastResult] = useState<DiceRollResult | null>(null);
   const [showHistory, setShowHistory] = useState(false);
+  const [firebasePeriodPrices, setFirebasePeriodPrices] = useState<Record<string, number>>({});
   const shuffleRef = useRef<number | null>(null);
   const doneRef = useRef<number | null>(null);
+  const initializedFromHistoryRef = useRef(false);
+  const preRollIdsRef = useRef<Set<string> | null>(null);
+  const sessionExactDiceRef = useRef<Record<string, { die1: number; die2: number; sum: number }>>({});
+
+  const isFirebaseUser = Boolean(
+    uid && uid !== SANDBOX_UID && !/^[0-9]{10}$/.test(uid)
+  );
+
+  useEffect(() => {
+    if (!isFirebaseUser) {
+      setFirebasePeriodPrices({});
+      return;
+    }
+    return subscribeDicePeriodPriceMap(true, setFirebasePeriodPrices);
+  }, [isFirebaseUser]);
 
   useEffect(() => {
     return () => {
@@ -127,19 +147,56 @@ export function LuckyDiceGame({
     [bets]
   );
 
+  const periodPriceMap = useMemo(() => {
+    const sandboxMap = getSandboxDicePeriodPriceMap();
+    return { ...sandboxMap, ...firebasePeriodPrices };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [firebasePeriodPrices, diceBets.length, lastResult?.bet.betId]);
+
+  const resolveDice = (bet: BetOrder) => {
+    const cached = sessionExactDiceRef.current[bet.betId];
+    if (cached) {
+      return { ...cached, exact: true };
+    }
+    return decodeDiceFromOrder(bet, periodPriceMap);
+  };
+
+  const visibleDiceBets = useMemo(
+    () =>
+      isRolling && preRollIdsRef.current
+        ? diceBets.filter((b) => preRollIdsRef.current?.has(b.betId))
+        : diceBets,
+    [diceBets, isRolling]
+  );
+
+  // Sync initial big dice faces with the latest recorded roll so stage matches Last Rolls
+  useEffect(() => {
+    if (initializedFromHistoryRef.current || isRolling || lastResult) return;
+    if (visibleDiceBets.length > 0) {
+      const latest = resolveDice(visibleDiceBets[0]);
+      setDie1(latest.die1);
+      setDie2(latest.die2);
+      initializedFromHistoryRef.current = true;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleDiceBets, isRolling, lastResult, periodPriceMap]);
+
   const recentRolls = useMemo(() => {
-    return diceBets.slice(0, 12).map((b) => {
-      const decoded = decodeDiceFromOrder(b);
+    return visibleDiceBets.slice(0, 12).map((b) => {
+      const decoded = resolveDice(b);
       const outcome: DiceChoice =
         decoded.sum < 7 ? 'down' : decoded.sum === 7 ? 'seven' : 'up';
       return {
         id: b.betId,
+        die1: decoded.die1,
+        die2: decoded.die2,
         sum: decoded.sum,
         outcome,
         won: b.status === 'won',
       };
     });
-  }, [diceBets]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleDiceBets, periodPriceMap]);
 
   const insufficientBalance = parsedAmount > 0 && parsedAmount > balance;
   const isAmountInvalid =
@@ -173,6 +230,7 @@ export function LuckyDiceGame({
       return;
     }
 
+    preRollIdsRef.current = new Set(diceBets.map((b) => b.betId));
     setIsRolling(true);
     setLastResult(null);
 
@@ -189,11 +247,19 @@ export function LuckyDiceGame({
         feePercent: serviceFeePercent,
       });
 
+      // Cache exact roll result so Last Rolls / My Rolls / Stage always agree
+      sessionExactDiceRef.current[result.bet.betId] = {
+        die1: result.die1,
+        die2: result.die2,
+        sum: result.sum,
+      };
+
       doneRef.current = window.setTimeout(() => {
         if (shuffleRef.current !== null) {
           window.clearInterval(shuffleRef.current);
           shuffleRef.current = null;
         }
+        preRollIdsRef.current = null;
         setDie1(result.die1);
         setDie2(result.die2);
         setIsRolling(false);
@@ -217,6 +283,7 @@ export function LuckyDiceGame({
         window.clearInterval(shuffleRef.current);
         shuffleRef.current = null;
       }
+      preRollIdsRef.current = null;
       setIsRolling(false);
       onToast(
         'error',
@@ -227,8 +294,7 @@ export function LuckyDiceGame({
   };
 
   const currentSum = die1 + die2;
-  const currentSumLabel =
-    currentSum < 7 ? 'CHHOTA (2–6)' : currentSum === 7 ? 'LUCKY 7' : 'BADA (8–12)';
+  const currentSumLabel = getDiceSumLabel(currentSum);
 
   return (
     <FullscreenGameShell
@@ -290,7 +356,7 @@ export function LuckyDiceGame({
                   <XCircle className="w-4 h-4 text-rose-300 shrink-0" />
                 )}
                 <span className="truncate">
-                  {lastResult.die1}+{lastResult.die2} = {lastResult.sum} ({currentSumLabel})
+                  {lastResult.die1}+{lastResult.die2} = {lastResult.sum} ({getDiceSumLabel(lastResult.sum)})
                 </span>
               </div>
               <span className="font-mono tabular-nums shrink-0">
@@ -451,13 +517,13 @@ export function LuckyDiceGame({
               <History className="w-3.5 h-3.5 text-amber-300" />
               <span>{recentRolls.length > 0 ? 'Last Rolls' : 'No rolls yet'}</span>
             </div>
-            {diceBets.length > 0 && (
+            {visibleDiceBets.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowHistory((v) => !v)}
                 className="text-[11px] font-bold text-amber-300 hover:text-amber-200 underline underline-offset-4 cursor-pointer"
               >
-                {showHistory ? 'Hide History' : `My Rolls (${diceBets.length})`}
+                {showHistory ? 'Hide History' : `My Rolls (${visibleDiceBets.length})`}
               </button>
             )}
           </div>
@@ -467,7 +533,7 @@ export function LuckyDiceGame({
               {recentRolls.map((r) => (
                 <span
                   key={r.id}
-                  title={`Total ${r.sum}`}
+                  title={`${r.die1} + ${r.die2} = ${r.sum}`}
                   className={`w-7 h-7 rounded-full shrink-0 flex items-center justify-center text-[11px] font-black font-mono tabular-nums shadow-xs ring-1 ${
                     r.outcome === 'seven'
                       ? 'bg-gradient-to-br from-amber-300 to-orange-500 text-slate-950 ring-amber-200/80'
@@ -482,11 +548,11 @@ export function LuckyDiceGame({
             </div>
           )}
 
-          {showHistory && diceBets.length > 0 && (
+          {showHistory && visibleDiceBets.length > 0 && (
             <div className="mt-2.5 space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
-              {diceBets.slice(0, 10).map((b) => {
+              {visibleDiceBets.slice(0, 10).map((b) => {
                 const pick = colorToDiceChoice(b.selectionValue);
-                const decoded = decodeDiceFromOrder(b);
+                const decoded = resolveDice(b);
                 const won = b.status === 'won';
                 const pickText =
                   pick === 'down' ? '2–6' : pick === 'seven' ? '7' : '8–12';

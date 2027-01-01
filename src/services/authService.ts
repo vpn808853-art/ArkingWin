@@ -1,6 +1,7 @@
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendPasswordResetEmail,
   signInAnonymously,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -29,6 +30,7 @@ import { OperationType } from '../types/game';
 export interface MemberSession {
   userId10: string;
   email: string;
+  mobile?: string;
   displayName: string;
   address?: string;
   city?: string;
@@ -45,6 +47,7 @@ export interface AuthSessionState {
 interface MemberAccountRecord {
   userId10: string;
   email: string;
+  mobile?: string;
   displayName: string;
   address: string;
   city: string;
@@ -61,7 +64,107 @@ interface MemberAccountRecord {
 }
 
 const LOCAL_MEMBERS_KEY = 'ark_local_members_v1';
+const MEMBER_SESSION_KEY = 'ark_member_session_v1';
 const pendingWalletInit = new Map<string, Promise<void>>();
+
+export function saveMemberSession(session: MemberSession | null): void {
+  try {
+    if (!session || !/^[0-9]{10}$/.test(session.userId10)) {
+      localStorage.removeItem(MEMBER_SESSION_KEY);
+      return;
+    }
+    const clean: MemberSession = {
+      userId10: session.userId10,
+      email: (session.email || '').slice(0, 120),
+      mobile: (session.mobile || '').slice(0, 16),
+      displayName: (session.displayName || `Player ${session.userId10.slice(-4)}`).slice(0, 80),
+      address: (session.address || '').slice(0, 240),
+      city: (session.city || '').slice(0, 80),
+      pincode: (session.pincode || '').slice(0, 16),
+      token: session.token || `member_${session.userId10}`,
+    };
+    localStorage.setItem(MEMBER_SESSION_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadSavedMemberSession(): MemberSession | null {
+  try {
+    const raw = localStorage.getItem(MEMBER_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<MemberSession>;
+    if (!parsed || typeof parsed.userId10 !== 'string' || !/^[0-9]{10}$/.test(parsed.userId10)) {
+      return null;
+    }
+    return {
+      userId10: parsed.userId10,
+      email: typeof parsed.email === 'string' ? parsed.email : '',
+      mobile: typeof parsed.mobile === 'string' ? parsed.mobile : '',
+      displayName:
+        typeof parsed.displayName === 'string' && parsed.displayName.trim()
+          ? parsed.displayName
+          : `Player ${parsed.userId10.slice(-4)}`,
+      address: typeof parsed.address === 'string' ? parsed.address : '',
+      city: typeof parsed.city === 'string' ? parsed.city : '',
+      pincode: typeof parsed.pincode === 'string' ? parsed.pincode : '',
+      token: typeof parsed.token === 'string' ? parsed.token : `member_${parsed.userId10}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearMemberSession(): void {
+  try {
+    localStorage.removeItem(MEMBER_SESSION_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function refreshMemberSessionFromRemote(
+  session: MemberSession
+): Promise<MemberSession | null> {
+  if (!isFirebaseConfigured || !db || !/^[0-9]{10}$/.test(session.userId10)) {
+    return session;
+  }
+  try {
+    const snap = await getDoc(doc(db, 'memberAccounts', session.userId10));
+    if (!snap.exists()) return session;
+    const rec = snap.data() as MemberAccountRecord;
+    const refreshed: MemberSession = {
+      userId10: rec.userId10,
+      email: rec.email || session.email || '',
+      mobile: rec.mobile || session.mobile || '',
+      displayName: rec.displayName || session.displayName,
+      address: rec.address ?? session.address ?? '',
+      city: rec.city ?? session.city ?? '',
+      pincode: rec.pincode ?? session.pincode ?? '',
+      token: session.token,
+    };
+    saveMemberSession(refreshed);
+    saveLocalMemberRecord(rec);
+    return refreshed;
+  } catch {
+    return session;
+  }
+}
+
+export async function sendFirebasePasswordReset(email: string): Promise<void> {
+  if (!isFirebaseConfigured || !auth) {
+    throw new Error('Firebase is not configured.');
+  }
+  const cleanEmail = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid Email ID.');
+  }
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
+  } catch (error) {
+    throw new Error(mapAuthError(error));
+  }
+}
 
 export async function checkIsFirebaseAdmin(user: User | null): Promise<boolean> {
   if (!user || !isFirebaseConfigured) return false;
@@ -332,6 +435,34 @@ function saveLocalMemberRecord(rec: MemberAccountRecord): void {
   }
 }
 
+async function hashEmailForIndex(email: string): Promise<string | null> {
+  const clean = email.trim().toLowerCase();
+  if (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) return null;
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    const encoded = new TextEncoder().encode(`arkingwin_email_v1:${clean}`);
+    const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, '0')
+    ).join('');
+  }
+  return null;
+}
+
+async function saveMemberEmailIndex(email: string, userId10: string): Promise<void> {
+  if (!isFirebaseConfigured || !db || !/^[0-9]{10}$/.test(userId10)) return;
+  const emailHash = await hashEmailForIndex(email);
+  if (!emailHash || !/^[a-f0-9]{64}$/.test(emailHash)) return;
+  try {
+    await setDoc(doc(db, 'memberEmailIndex', emailHash), {
+      userId10,
+      emailHash,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {
+    // Skip if already claimed or offline
+  }
+}
+
 async function saveMemberAccountEverywhere(
   rec: MemberAccountRecord
 ): Promise<void> {
@@ -341,6 +472,9 @@ async function saveMemberAccountEverywhere(
       await setDoc(doc(db, 'memberAccounts', rec.userId10), rec);
     } catch (err) {
       console.warn('Firestore memberAccount sync skipped:', err);
+    }
+    if (rec.email) {
+      await saveMemberEmailIndex(rec.email, rec.userId10);
     }
   }
 }
@@ -588,6 +722,7 @@ export async function loginMemberWithId(
   return {
     userId10: record.userId10,
     email: record.email || '',
+    mobile: record.mobile || '',
     displayName: record.displayName || `Player ${cleanId.slice(-4)}`,
     address: record.address || '',
     city: record.city || '',
@@ -600,6 +735,7 @@ export async function updateMemberProfile(params: {
   token: string;
   userId10?: string;
   email?: string;
+  mobile?: string;
   displayName: string;
   address: string;
   city: string;
@@ -609,6 +745,14 @@ export async function updateMemberProfile(params: {
   if (cleanName.length < 2) {
     throw new Error('Name must be at least 2 characters.');
   }
+  const cleanEmail = (params.email || '').trim().toLowerCase().slice(0, 120);
+  if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid Email ID.');
+  }
+  const cleanMobile = (params.mobile || '').replace(/[^0-9+]/g, '').slice(0, 16);
+  if (cleanMobile && cleanMobile.replace(/\D/g, '').length < 10) {
+    throw new Error('Please enter a valid 10-digit mobile number.');
+  }
   const cleanAddress = params.address.trim().slice(0, 240);
   const cleanCity = params.city.trim().slice(0, 80);
   const cleanPincode = params.pincode
@@ -616,7 +760,6 @@ export async function updateMemberProfile(params: {
     .trim()
     .slice(0, 16);
 
-  // Try Express server update if session uses a server-issued JWT-like token
   const apiRes = await tryFetchJsonApi('/api/member/profile', {
     method: 'POST',
     headers: {
@@ -637,14 +780,34 @@ export async function updateMemberProfile(params: {
       : params.userId10 || '';
 
   const nowIso = new Date().toISOString();
+  let finalEmail = cleanEmail;
 
   if (resolvedId) {
     const localAll = loadLocalMemberRecords();
     const existingLocal = localAll[resolvedId];
+    let remoteExistingEmail = existingLocal?.email || '';
+
+    if (isFirebaseConfigured && db) {
+      try {
+        const snap = await getDoc(doc(db, 'memberAccounts', resolvedId));
+        if (snap.exists()) {
+          const d = snap.data() as MemberAccountRecord;
+          remoteExistingEmail = d.email || '';
+        }
+      } catch {
+        // Ignore read error and proceed with local value
+      }
+    }
+
+    // Once an email is linked, preserve it unless currently empty (prevents accidental overwrite)
+    finalEmail = remoteExistingEmail ? remoteExistingEmail : cleanEmail;
+
     if (existingLocal) {
       saveLocalMemberRecord({
         ...existingLocal,
         displayName: cleanName,
+        email: finalEmail,
+        mobile: cleanMobile,
         address: cleanAddress,
         city: cleanCity,
         pincode: cleanPincode,
@@ -654,46 +817,247 @@ export async function updateMemberProfile(params: {
 
     if (isFirebaseConfigured && db) {
       try {
-        await updateDoc(doc(db, 'memberAccounts', resolvedId), {
+        const patch: Record<string, unknown> = {
           displayName: cleanName,
+          mobile: cleanMobile,
           address: cleanAddress,
           city: cleanCity,
           pincode: cleanPincode,
           updatedAt: nowIso,
-        });
+        };
+        if (!remoteExistingEmail && finalEmail) {
+          patch.email = finalEmail;
+        }
+        await updateDoc(doc(db, 'memberAccounts', resolvedId), patch);
+        if (!remoteExistingEmail && finalEmail) {
+          await saveMemberEmailIndex(finalEmail, resolvedId);
+        }
       } catch (err) {
         console.warn('Firestore memberAccount profile update skipped:', err);
       }
     }
   }
 
-  if (apiRes?.ok) {
-    return {
-      userId10: String(apiRes.data.userId10 || resolvedId),
-      email: String(apiRes.data.email || params.email || ''),
-      displayName: String(apiRes.data.displayName || cleanName),
-      address: cleanAddress,
-      city: cleanCity,
-      pincode: cleanPincode,
-      token: String(apiRes.data.token || params.token),
-    };
-  }
-
-  return {
+  const updatedSession: MemberSession = {
     userId10: resolvedId,
-    email: params.email || '',
+    email: finalEmail,
+    mobile: cleanMobile,
     displayName: cleanName,
     address: cleanAddress,
     city: cleanCity,
     pincode: cleanPincode,
-    token: params.token,
+    token:
+      apiRes?.ok && typeof apiRes.data.token === 'string'
+        ? apiRes.data.token
+        : params.token,
   };
+  saveMemberSession(updatedSession);
+  return updatedSession;
+}
+
+export async function changeMemberPassword(params: {
+  userId10: string;
+  oldPassword: string;
+  newPassword: string;
+}): Promise<void> {
+  const cleanId = params.userId10.replace(/\D/g, '');
+  const cleanOld = params.oldPassword.trim().toUpperCase();
+  const cleanNew = params.newPassword.trim().toUpperCase();
+
+  if (!/^[0-9]{10}$/.test(cleanId)) {
+    throw new Error('Invalid 10-digit User ID.');
+  }
+  if (!/^[A-Z0-9]{10}$/.test(cleanNew)) {
+    throw new Error('New password must be exactly 10 CAPITAL letters/numbers.');
+  }
+
+  let record: MemberAccountRecord | null = null;
+  if (isFirebaseConfigured && db) {
+    try {
+      const snap = await getDoc(doc(db, 'memberAccounts', cleanId));
+      if (snap.exists()) {
+        record = snap.data() as MemberAccountRecord;
+      }
+    } catch {
+      // Fallback to local
+    }
+  }
+  if (!record) {
+    record = loadLocalMemberRecords()[cleanId] || null;
+  }
+  if (!record) {
+    throw new Error('Account not found.');
+  }
+
+  const oldHash = await hashMemberPassword(cleanOld, record.salt);
+  if (oldHash !== record.passHash) {
+    throw new Error('Current password galat hai.');
+  }
+
+  const newSalt = generateHexSalt(16);
+  const newHash = await hashMemberPassword(cleanNew, newSalt);
+  const nowIso = new Date().toISOString();
+
+  saveLocalMemberRecord({
+    ...record,
+    salt: newSalt,
+    passHash: newHash,
+    updatedAt: nowIso,
+  });
+
+  if (isFirebaseConfigured && db) {
+    await updateDoc(doc(db, 'memberAccounts', cleanId), {
+      salt: newSalt,
+      passHash: newHash,
+      updatedAt: nowIso,
+    });
+  }
+}
+
+export async function verifyEmailForPasswordReset(
+  email: string,
+  optionalUserId = ''
+): Promise<{ userId10: string; displayName: string; email: string }> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid Email ID.');
+  }
+  let targetId = optionalUserId.replace(/\D/g, '').slice(0, 10);
+
+  // If user didn't remember their 10-digit ID, resolve via local store or privacy-safe hashed email index
+  if (!/^[0-9]{10}$/.test(targetId)) {
+    const localAll = loadLocalMemberRecords();
+    const match = Object.values(localAll).find(
+      (r) => (r.email || '').trim().toLowerCase() === cleanEmail
+    );
+    if (match) {
+      targetId = match.userId10;
+    } else if (isFirebaseConfigured && db) {
+      const emailHash = await hashEmailForIndex(cleanEmail);
+      if (emailHash) {
+        try {
+          const idxSnap = await getDoc(doc(db, 'memberEmailIndex', emailHash));
+          if (idxSnap.exists()) {
+            const idxData = idxSnap.data() as { userId10?: string };
+            if (idxData.userId10 && /^[0-9]{10}$/.test(idxData.userId10)) {
+              targetId = idxData.userId10;
+            }
+          }
+        } catch {
+          // Ignore lookup error
+        }
+      }
+    }
+  }
+
+  if (!/^[0-9]{10}$/.test(targetId)) {
+    throw new Error(
+      'Is Email ID se koi 10-digit account nahi mila. Kripya apna 10-digit User ID bhi dalein.'
+    );
+  }
+
+  let record: MemberAccountRecord | null = null;
+  if (isFirebaseConfigured && db) {
+    try {
+      const snap = await getDoc(doc(db, 'memberAccounts', targetId));
+      if (snap.exists()) {
+        record = snap.data() as MemberAccountRecord;
+      }
+    } catch {
+      // Fallback to local
+    }
+  }
+  if (!record) {
+    record = loadLocalMemberRecords()[targetId] || null;
+  }
+
+  if (!record) {
+    throw new Error('10-digit User ID nahi mila.');
+  }
+  if (!record.email || !record.email.trim()) {
+    throw new Error(
+      'Is One-Click account me abhi Email ID link nahi hai. Kripya Customer Support se sampark karein.'
+    );
+  }
+  if (record.email.trim().toLowerCase() !== cleanEmail) {
+    throw new Error('Email ID aur User ID match nahi ho rahe.');
+  }
+
+  return {
+    userId10: record.userId10,
+    displayName: record.displayName || `Player ${record.userId10.slice(-4)}`,
+    email: record.email.trim().toLowerCase(),
+  };
+}
+
+export async function resetMemberPasswordWithEmail(params: {
+  userId10: string;
+  email: string;
+  customNewPassword?: string;
+}): Promise<{ userId10: string; newPassword: string; displayName: string }> {
+  const verified = await verifyEmailForPasswordReset(params.email, params.userId10);
+  const newPassword =
+    params.customNewPassword && params.customNewPassword.trim()
+      ? params.customNewPassword.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+      : generate10CharCapitalPassword();
+
+  if (!/^[A-Z0-9]{10}$/.test(newPassword)) {
+    throw new Error('New password must be exactly 10 CAPITAL letters/numbers.');
+  }
+
+  let record: MemberAccountRecord | null = null;
+  if (isFirebaseConfigured && db) {
+    try {
+      const snap = await getDoc(doc(db, 'memberAccounts', verified.userId10));
+      if (snap.exists()) {
+        record = snap.data() as MemberAccountRecord;
+      }
+    } catch {
+      // Fallback to local
+    }
+  }
+  if (!record) {
+    record = loadLocalMemberRecords()[verified.userId10] || null;
+  }
+  if (!record) {
+    throw new Error('Account not found.');
+  }
+
+  const newSalt = generateHexSalt(16);
+  const newHash = await hashMemberPassword(newPassword, newSalt);
+  const nowIso = new Date().toISOString();
+
+  saveLocalMemberRecord({
+    ...record,
+    salt: newSalt,
+    passHash: newHash,
+    updatedAt: nowIso,
+  });
+
+  if (isFirebaseConfigured && db) {
+    await updateDoc(doc(db, 'memberAccounts', verified.userId10), {
+      salt: newSalt,
+      passHash: newHash,
+      updatedAt: nowIso,
+    });
+  }
+
+  return {
+    userId10: verified.userId10,
+    newPassword,
+    displayName: verified.displayName,
+  };
+}
+
+export function generateStrongMemberPassword(): string {
+  return generate10CharCapitalPassword();
 }
 
 export async function updateFirebaseUserProfile(
   uid: string,
   params: {
     displayName: string;
+    mobile?: string;
     address: string;
     city: string;
     pincode: string;
@@ -706,10 +1070,12 @@ export async function updateFirebaseUserProfile(
   if (cleanName.length < 2) {
     throw new Error('Name must be at least 2 characters.');
   }
+  const cleanMobile = (params.mobile || '').replace(/[^0-9+]/g, '').slice(0, 16);
   const path = `users/${uid}`;
   try {
     await updateDoc(doc(db, 'users', uid), {
       displayName: cleanName,
+      mobile: cleanMobile,
       address: params.address.trim().slice(0, 240),
       city: params.city.trim().slice(0, 80),
       pincode: params.pincode.trim().slice(0, 16),

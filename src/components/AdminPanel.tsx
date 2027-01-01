@@ -9,6 +9,7 @@ import {
   Headphones,
   KeyRound,
   Lock,
+  Plane,
   PlusCircle,
   QrCode,
   RotateCcw,
@@ -67,6 +68,7 @@ import {
 } from '../types/game';
 import { PaymentMethodTag } from './PaymentMethodIcon';
 import { AdminUsersTab } from './AdminUsersTab';
+import { AdminAviatorTab } from './AdminAviatorTab';
 
 interface AdminPanelProps {
   isOpen: boolean;
@@ -81,7 +83,7 @@ interface AdminPanelProps {
   onToast: (kind: ToastKind, title: string, description?: string) => void;
 }
 
-type AdminTab = 'round' | 'traffic' | 'users' | 'payments' | 'gateway' | 'settings';
+type AdminTab = 'round' | 'aviator' | 'traffic' | 'users' | 'payments' | 'gateway' | 'settings';
 
 const ADMIN_PIN = '1234';
 
@@ -611,7 +613,7 @@ export function AdminPanel({
               </div>
 
               {unlocked && (
-                <div className="relative mt-4 grid grid-cols-6 gap-1 bg-black/35 p-1.5 rounded-2xl ring-1 ring-white/10 shadow-[inset_0_2px_6px_rgba(0,0,0,0.45)]">
+                <div className="relative mt-4 flex items-center gap-1.5 overflow-x-auto bg-black/35 p-1.5 rounded-2xl ring-1 ring-white/10 shadow-[inset_0_2px_6px_rgba(0,0,0,0.45)]">
                   {(
                     [
                       {
@@ -621,6 +623,14 @@ export function AdminPanel({
                         iconActive: 'text-emerald-700',
                         iconIdle: 'text-emerald-300',
                         lip: 'border-b-emerald-600',
+                      },
+                      {
+                        id: 'aviator' as AdminTab,
+                        label: 'Aviator',
+                        Icon: Plane,
+                        iconActive: 'text-rose-700',
+                        iconIdle: 'text-rose-300',
+                        lip: 'border-b-rose-600',
                       },
                       {
                         id: 'traffic' as AdminTab,
@@ -670,7 +680,7 @@ export function AdminPanel({
                         key={id}
                         type="button"
                         onClick={() => setActiveTab(id)}
-                        className={`relative min-h-[54px] px-1 py-1.5 rounded-xl text-[10px] font-extrabold flex flex-col items-center justify-center gap-1 transition-all duration-150 ${
+                        className={`relative min-h-[54px] min-w-[56px] flex-1 px-1.5 py-1.5 rounded-xl text-[10px] font-extrabold flex flex-col items-center justify-center gap-1 transition-all duration-150 shrink-0 ${
                           isActive
                             ? `bg-gradient-to-b from-white to-slate-100 text-slate-950 border-b-[3px] ${lip} -translate-y-[2px] shadow-[0_6px_14px_-3px_rgba(0,0,0,0.55),inset_0_1px_0_#ffffff]`
                             : 'bg-white/[0.08] hover:bg-white/[0.14] text-slate-200 border border-white/10 border-b-[2px] border-b-black/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.12)] active:translate-y-[1px]'
@@ -1056,6 +1066,15 @@ export function AdminPanel({
                       </div>
                     </section>
                   </div>
+                )}
+
+                {/* TAB: LIVE AVIATOR CONTROL */}
+                {activeTab === 'aviator' && (
+                  <AdminAviatorTab
+                    adminUid={uid}
+                    isFirebaseAdmin={isFirebaseAdmin}
+                    onToast={onToast}
+                  />
                 )}
 
                 {/* TAB 2: REAL-TIME TRAFFIC, DEPOSITS & WITHDRAWALS */}

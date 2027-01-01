@@ -48,7 +48,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'isAnonymous',
           'balance', 'totalDeposited', 'totalWithdrawn', 'lastWinBetId',
-          'address', 'city', 'pincode',
+          'mobile', 'address', 'city', 'pincode',
           'blocked', 'blockedReason', 'blockedAt',
           'lastGameOpened', 'lastGameOpenedAt', 'lastActiveAt',
           'createdAt', 'updatedAt'
@@ -57,10 +57,11 @@ service cloud.firestore {
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
         && data.email is string && data.email.size() <= 120
         && data.isAnonymous is bool
-        && data.balance is number && data.balance >= 0 && data.balance <= 10000000
+        && data.balance is number && data.balance >= 0 && data.balance <= 1000000000
         && data.totalDeposited is number && data.totalDeposited >= 0
         && data.totalWithdrawn is number && data.totalWithdrawn >= 0
         && (!('lastWinBetId' in data) || isValidId(data.lastWinBetId))
+        && (!('mobile' in data) || (data.mobile is string && data.mobile.size() <= 16))
         && (!('address' in data) || (data.address is string && data.address.size() <= 240))
         && (!('city' in data) || (data.city is string && data.city.size() <= 80))
         && (!('pincode' in data) || (data.pincode is string && data.pincode.size() <= 16))
@@ -116,7 +117,7 @@ service cloud.firestore {
           'betId', 'userId', 'periodId', 'displayPeriod', 'mode',
           'selectionType', 'selectionValue', 'contractAmount', 'quantity',
           'totalAmount', 'fee', 'deliveryAmount', 'status', 'payout',
-          'winningNumber', 'createdAt', 'settledAt'
+          'winningNumber', 'diceDie1', 'diceDie2', 'createdAt', 'settledAt'
         ])
         && isValidId(data.betId)
         && isValidId(data.userId)
@@ -131,8 +132,10 @@ service cloud.firestore {
         && data.fee is number && data.fee >= 0
         && data.deliveryAmount is number && data.deliveryAmount > 0 && data.deliveryAmount <= data.totalAmount
         && data.status in ['pending', 'won', 'lost']
-        && data.payout is number && data.payout >= 0 && data.payout <= 9000000
+        && data.payout is number && data.payout >= 0 && data.payout <= 100000000
         && (!('winningNumber' in data) || (data.winningNumber is int && data.winningNumber >= 0 && data.winningNumber <= 9))
+        && (!('diceDie1' in data) || (data.diceDie1 is int && data.diceDie1 >= 1 && data.diceDie1 <= 6))
+        && (!('diceDie2' in data) || (data.diceDie2 is int && data.diceDie2 >= 1 && data.diceDie2 <= 6))
         && data.createdAt is timestamp
         && (!('settledAt' in data) || data.settledAt is timestamp);
     }
@@ -244,20 +247,21 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'userId10', 'email', 'displayName', 'address', 'city', 'pincode',
           'salt', 'passHash', 'balance', 'totalDeposited', 'totalWithdrawn',
-          'signupMethod', 'lastActiveAt',
+          'mobile', 'signupMethod', 'lastActiveAt',
           'blocked', 'blockedReason', 'blockedAt',
           'lastGameOpened', 'lastGameOpenedAt',
           'createdAt', 'updatedAt'
         ])
         && isValid10DigitId(data.userId10)
         && data.email is string && data.email.size() <= 120
+        && (!('mobile' in data) || (data.mobile is string && data.mobile.size() <= 16))
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
         && data.address is string && data.address.size() <= 240
         && data.city is string && data.city.size() <= 80
         && data.pincode is string && data.pincode.size() <= 16
         && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 64
         && data.passHash is string && data.passHash.size() >= 32 && data.passHash.size() <= 128
-        && (!('balance' in data) || (data.balance is number && data.balance >= 0 && data.balance <= 10000000))
+        && (!('balance' in data) || (data.balance is number && data.balance >= 0 && data.balance <= 1000000000))
         && (!('totalDeposited' in data) || (data.totalDeposited is number && data.totalDeposited >= 0))
         && (!('totalWithdrawn' in data) || (data.totalWithdrawn is number && data.totalWithdrawn >= 0))
         && (!('signupMethod' in data) || data.signupMethod in ['one_click', 'email'])
@@ -286,13 +290,22 @@ service cloud.firestore {
       allow update: if isValid10DigitId(userId10)
         && isValidMemberAccount(incoming())
         && incoming().userId10 == existing().userId10
-        && incoming().email == existing().email
-        && incoming().salt == existing().salt
-        && incoming().passHash == existing().passHash
         && incoming().createdAt == existing().createdAt
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'blocked', 'blockedReason', 'blockedAt', 'updatedAt'])) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'address', 'city', 'pincode', 'lastActiveAt', 'lastGameOpened', 'lastGameOpenedAt', 'updatedAt']))
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'email', 'mobile', 'blocked', 'blockedReason', 'blockedAt', 'updatedAt'])) ||
+          (incoming().email == existing().email
+            && incoming().salt == existing().salt
+            && incoming().passHash == existing().passHash
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mobile', 'address', 'city', 'pincode', 'lastActiveAt', 'lastGameOpened', 'lastGameOpenedAt', 'updatedAt'])) ||
+          (existing().email == ''
+            && incoming().email is string
+            && incoming().email.size() >= 5
+            && incoming().email.size() <= 120
+            && incoming().salt == existing().salt
+            && incoming().passHash == existing().passHash
+            && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'mobile', 'address', 'city', 'pincode', 'updatedAt'])) ||
+          (incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['salt', 'passHash', 'updatedAt']))
         );
       allow delete: if isAdmin();
 
@@ -311,7 +324,7 @@ service cloud.firestore {
             'betId', 'userId', 'periodId', 'displayPeriod', 'mode',
             'selectionType', 'selectionValue', 'contractAmount', 'quantity',
             'totalAmount', 'fee', 'deliveryAmount', 'status', 'payout',
-            'winningNumber', 'createdAt', 'settledAt'
+            'winningNumber', 'diceDie1', 'diceDie2', 'createdAt', 'settledAt'
           ])
           && incoming().betId == logId
           && incoming().userId == userId10
@@ -326,8 +339,10 @@ service cloud.firestore {
           && incoming().fee is number && incoming().fee >= 0
           && incoming().deliveryAmount is number && incoming().deliveryAmount >= 0
           && incoming().status in ['pending', 'won', 'lost']
-          && incoming().payout is number && incoming().payout >= 0 && incoming().payout <= 9000000
+          && incoming().payout is number && incoming().payout >= 0 && incoming().payout <= 100000000
           && (!('winningNumber' in incoming()) || (incoming().winningNumber is int && incoming().winningNumber >= 0 && incoming().winningNumber <= 9))
+          && (!('diceDie1' in incoming()) || (incoming().diceDie1 is int && incoming().diceDie1 >= 1 && incoming().diceDie1 <= 6))
+          && (!('diceDie2' in incoming()) || (incoming().diceDie2 is int && incoming().diceDie2 >= 1 && incoming().diceDie2 <= 6))
           && incoming().createdAt is string && incoming().createdAt.size() <= 40
           && (!('settledAt' in incoming()) || (incoming().settledAt is string && incoming().settledAt.size() <= 40));
         allow delete: if isAdmin();
@@ -357,7 +372,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'blocked', 'blockedReason', 'blockedAt', 'updatedAt'])) ||
-          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'address', 'city', 'pincode', 'lastGameOpened', 'lastGameOpenedAt', 'lastActiveAt', 'updatedAt'])) ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mobile', 'address', 'city', 'pincode', 'lastGameOpened', 'lastGameOpenedAt', 'lastActiveAt', 'updatedAt'])) ||
           (isOwner(userId)
             && (!('blocked' in existing()) || existing().blocked != true)
             && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalWithdrawn', 'updatedAt'])
@@ -418,8 +433,8 @@ service cloud.firestore {
         && incoming().payout == 0
         && incoming().createdAt == request.time
         && (!('blocked' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.blocked != true)
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().totalAmount + 0.01
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().totalAmount - 0.01;
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().totalAmount + 0.05
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().totalAmount - 0.05;
       allow update: if isSignedIn()
         && isValidId(betId)
         && isValidBetOrder(incoming())
@@ -433,12 +448,15 @@ service cloud.firestore {
           (existing().userId == request.auth.uid
             && existing().status == 'pending'
             && incoming().status in ['won', 'lost']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'winningNumber', 'settledAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payout', 'winningNumber', 'diceDie1', 'diceDie2', 'settledAt'])
             && incoming().settledAt == request.time
             && exists(/databases/$(database)/documents/periods/$(existing().periodId))
             && (
               (incoming().status == 'lost' && incoming().payout == 0) ||
-              (incoming().status == 'won' && incoming().payout > 0 && incoming().payout <= existing().totalAmount * 9)
+              (incoming().status == 'won' && incoming().payout > 0 && (
+                (existing().betId.matches('^live_aviator_.*') && incoming().payout <= existing().totalAmount * 100000 && incoming().payout <= 100000000) ||
+                (!existing().betId.matches('^live_aviator_.*') && incoming().payout <= existing().totalAmount * 9)
+              ))
             ))
         );
     }
@@ -540,6 +558,50 @@ service cloud.firestore {
           (configId == 'payment_gateway' && isValidPaymentGatewayConfig(incoming())) ||
           (configId == 'customer_support' && isValidSupportConfig(incoming()))
         );
+    }
+
+    // Live Aviator Control State (Synchronized live rounds; strictly Admin writable)
+    match /liveAviator/{docId} {
+      allow get: if docId == 'control';
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && docId == 'control'
+        && incoming().keys().hasAll([
+          'nextCrashMultiplier', 'nextCrashRoundId', 'crashNowRoundId',
+          'paused', 'minBet', 'maxBet', 'updatedBy', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'nextCrashMultiplier', 'nextCrashRoundId', 'crashNowRoundId',
+          'customMode', 'customTarget', 'customStartMs', 'customCrashAtMs', 'customCrashMult',
+          'flightPace', 'paused', 'minBet', 'maxBet', 'updatedBy', 'updatedAt'
+        ])
+        && (incoming().nextCrashMultiplier == null || (incoming().nextCrashMultiplier is number && incoming().nextCrashMultiplier >= 1 && incoming().nextCrashMultiplier <= 100000))
+        && (incoming().nextCrashRoundId == null || incoming().nextCrashRoundId is int)
+        && (incoming().crashNowRoundId == null || incoming().crashNowRoundId is int)
+        && (!('customMode' in incoming()) || incoming().customMode in ['auto', 'target', 'unlimited'])
+        && (!('customTarget' in incoming()) || incoming().customTarget == null || (incoming().customTarget is number && incoming().customTarget >= 1 && incoming().customTarget <= 100000))
+        && (!('customStartMs' in incoming()) || incoming().customStartMs == null || incoming().customStartMs is number)
+        && (!('customCrashAtMs' in incoming()) || incoming().customCrashAtMs == null || incoming().customCrashAtMs is number)
+        && (!('customCrashMult' in incoming()) || incoming().customCrashMult == null || (incoming().customCrashMult is number && incoming().customCrashMult >= 1 && incoming().customCrashMult <= 1000000))
+        && (!('flightPace' in incoming()) || (incoming().flightPace is number && incoming().flightPace >= 0.03 && incoming().flightPace <= 0.5))
+        && incoming().paused is bool
+        && incoming().minBet is number && incoming().minBet >= 10 && incoming().minBet <= 10000
+        && incoming().maxBet is number && incoming().maxBet >= incoming().minBet && incoming().maxBet <= 100000
+        && incoming().updatedBy is string && incoming().updatedBy.size() <= 128
+        && incoming().updatedAt is string && incoming().updatedAt.size() <= 40;
+      allow delete: if isAdmin();
+    }
+    // Privacy-safe SHA-256 Email Lookup Index for Forgot Password (no public listing)
+    match /memberEmailIndex/{emailHash} {
+      allow get: if emailHash is string && emailHash.size() == 64 && emailHash.matches('^[a-f0-9]{64}$');
+      allow list: if false;
+      allow create: if emailHash is string && emailHash.size() == 64 && emailHash.matches('^[a-f0-9]{64}$')
+        && incoming().keys().hasAll(['userId10', 'emailHash', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId10', 'emailHash', 'updatedAt'])
+        && isValid10DigitId(incoming().userId10)
+        && incoming().emailHash == emailHash
+        && incoming().updatedAt is string && incoming().updatedAt.size() <= 40;
+      allow update, delete: if isAdmin();
     }
   }
 }

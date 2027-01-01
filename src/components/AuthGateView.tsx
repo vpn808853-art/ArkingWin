@@ -13,10 +13,13 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  generateStrongMemberPassword,
   loginMemberWithId,
   MemberSession,
   oneClickSignupMember,
   registerMemberByEmail,
+  resetMemberPasswordWithEmail,
+  verifyEmailForPasswordReset,
 } from '../services/authService';
 import { ToastKind } from '../types/game';
 import { SettingsPolicyModal } from './SettingsPolicyModal';
@@ -54,6 +57,19 @@ export function AuthGateView({ onMemberLogin, onToast }: AuthGateViewProps) {
   const [loginUserId, setLoginUserId] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Forgot Password state (via linked Email ID)
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotStep, setForgotStep] = useState<'verify' | 'set_new' | 'done'>('verify');
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotUserId, setForgotUserId] = useState('');
+  const [verifiedResetAccount, setVerifiedResetAccount] = useState<{
+    userId10: string;
+    displayName: string;
+    email: string;
+  } | null>(null);
+  const [resetNewPass, setResetNewPass] = useState('');
+  const [resetResultPass, setResetResultPass] = useState('');
 
   // Policy modal
   const [policyOpen, setPolicyOpen] = useState(false);
@@ -173,6 +189,58 @@ export function AuthGateView({ onMemberLogin, onToast }: AuthGateViewProps) {
     }
   };
 
+  const handleVerifyResetEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!forgotEmail.trim() || busy) return;
+    setBusy(true);
+    try {
+      const verified = await verifyEmailForPasswordReset(
+        forgotEmail.trim(),
+        forgotUserId.trim()
+      );
+      setVerifiedResetAccount(verified);
+      setResetNewPass(generateStrongMemberPassword());
+      setForgotStep('set_new');
+      onToast('success', 'Email Verified!', `Account ID ${verified.userId10} mila.`);
+    } catch (err) {
+      onToast(
+        'error',
+        'Verification failed',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifiedResetAccount || busy) return;
+    setBusy(true);
+    try {
+      const res = await resetMemberPasswordWithEmail({
+        userId10: verifiedResetAccount.userId10,
+        email: verifiedResetAccount.email,
+        customNewPassword: resetNewPass.trim() || undefined,
+      });
+      setResetResultPass(res.newPassword);
+      setForgotStep('done');
+      onToast(
+        'success',
+        'Password Reset Ho Gaya!',
+        'Naya password copy karke login karein.'
+      );
+    } catch (err) {
+      onToast(
+        'error',
+        'Reset failed',
+        err instanceof Error ? err.message : undefined
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#F4F6F9] flex flex-col justify-center px-4 py-8">
       <div className="w-full max-w-md mx-auto space-y-5">
@@ -208,7 +276,10 @@ export function AuthGateView({ onMemberLogin, onToast }: AuthGateViewProps) {
             </button>
             <button
               type="button"
-              onClick={() => setAuthTab('login')}
+              onClick={() => {
+                setAuthTab('login');
+                setForgotOpen(false);
+              }}
               className={`min-h-[42px] px-3 rounded-lg text-xs sm:text-sm font-bold transition-all ${
                 authTab === 'login'
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -319,6 +390,171 @@ export function AuthGateView({ onMemberLogin, onToast }: AuthGateViewProps) {
                 </button>
               )}
             </div>
+          ) : forgotOpen ? (
+            <div className="space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <KeyRound className="w-4 h-4 text-emerald-600" />
+                  <span>Reset Password (Email ID)</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForgotOpen(false);
+                    setForgotStep('verify');
+                  }}
+                  className="text-xs font-bold text-slate-500 hover:text-slate-900 underline cursor-pointer"
+                >
+                  Back to Login
+                </button>
+              </div>
+
+              {forgotStep === 'verify' && (
+                <form onSubmit={handleVerifyResetEmail} className="space-y-3">
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Apna linked <strong>Email ID</strong> dalein. Agar aapko apna
+                    10-digit User ID yaad hai to wo bhi daal sakte hain.
+                  </p>
+                  <div>
+                    <label
+                      htmlFor="forgot-email"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Registered Email ID *
+                    </label>
+                    <input
+                      id="forgot-email"
+                      type="email"
+                      required
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="Enter your linked email"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="forgot-uid"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      10-Digit User ID (Optional)
+                    </label>
+                    <input
+                      id="forgot-uid"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={10}
+                      value={forgotUserId}
+                      onChange={(e) =>
+                        setForgotUserId(e.target.value.replace(/\D/g, '').slice(0, 10))
+                      }
+                      placeholder="If remembered, enter 10-digit ID"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900 text-sm font-mono tabular-nums"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy || !forgotEmail.trim()}
+                    className="w-full min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
+                  >
+                    {busy ? 'Checking...' : 'Verify Email ID'}
+                  </button>
+                </form>
+              )}
+
+              {forgotStep === 'set_new' && verifiedResetAccount && (
+                <form onSubmit={handleConfirmPasswordReset} className="space-y-3">
+                  <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-950">
+                    <p className="font-bold">Account Verified!</p>
+                    <p className="font-mono mt-0.5">
+                      ID: <strong>{verifiedResetAccount.userId10}</strong> ({verifiedResetAccount.displayName})
+                    </p>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label
+                        htmlFor="reset-new-pass"
+                        className="text-xs font-semibold text-slate-700"
+                      >
+                        New 10-Char Capital Password
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setResetNewPass(generateStrongMemberPassword())}
+                        className="text-[11px] font-bold text-indigo-700 underline cursor-pointer"
+                      >
+                        Generate New
+                      </button>
+                    </div>
+                    <input
+                      id="reset-new-pass"
+                      type="text"
+                      required
+                      maxLength={10}
+                      autoCapitalize="characters"
+                      value={resetNewPass}
+                      onChange={(e) =>
+                        setResetNewPass(
+                          e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10)
+                        )
+                      }
+                      placeholder="10-CHAR CAPITAL PASSWORD"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 font-mono text-sm tracking-wider uppercase"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy || resetNewPass.length !== 10}
+                    className="w-full min-h-[46px] rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-bold cursor-pointer"
+                  >
+                    {busy ? 'Resetting...' : 'Reset Password Now'}
+                  </button>
+                </form>
+              )}
+
+              {forgotStep === 'done' && verifiedResetAccount && (
+                <div className="space-y-3">
+                  <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-1.5 text-center">
+                    <p className="text-xs font-bold text-emerald-900">
+                      Naya Password Ready Hai!
+                    </p>
+                    <p className="text-xs font-mono text-slate-800">
+                      ID: <strong>{verifiedResetAccount.userId10}</strong>
+                    </p>
+                    <p className="text-lg font-black font-mono tracking-wider text-slate-950">
+                      {resetResultPass}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard
+                        .writeText(
+                          `User ID: ${verifiedResetAccount.userId10}\nPassword: ${resetResultPass}`
+                        )
+                        .catch(() => {});
+                      onToast('success', 'Copied!', 'Ab login karein.');
+                    }}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-900 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy ID &amp; New Password</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginUserId(verifiedResetAccount.userId10);
+                      setLoginPassword(resetResultPass);
+                      setForgotOpen(false);
+                      setForgotStep('verify');
+                    }}
+                    className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold cursor-pointer"
+                  >
+                    Fill &amp; Go to Login
+                  </button>
+                </div>
+              )}
+            </div>
           ) : (
             <form onSubmit={handleLoginWithId} className="space-y-3.5">
               {generatedCreds && (
@@ -369,12 +605,25 @@ export function AuthGateView({ onMemberLogin, onToast }: AuthGateViewProps) {
               </div>
 
               <div>
-                <label
-                  htmlFor="gate-login-pass"
-                  className="block text-xs font-semibold text-slate-700 mb-1"
-                >
-                  10-Char Capital Password
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="gate-login-pass"
+                    className="text-xs font-semibold text-slate-700"
+                  >
+                    10-Char Capital Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotUserId(loginUserId);
+                      setForgotStep('verify');
+                      setForgotOpen(true);
+                    }}
+                    className="text-[11px] font-bold text-emerald-700 hover:text-emerald-800 underline cursor-pointer"
+                  >
+                    Forgot Password?
+                  </button>
+                </div>
                 <input
                   id="gate-login-pass"
                   type="text"

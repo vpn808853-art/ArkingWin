@@ -1,7 +1,12 @@
 import {
+  collection,
   doc,
+  limit,
+  onSnapshot,
+  query,
   runTransaction,
   serverTimestamp,
+  where,
 } from 'firebase/firestore';
 import {
   db,
@@ -49,6 +54,12 @@ export function diceSumToChoice(sum: number): DiceChoice {
   return 'up';
 }
 
+export function getDiceSumLabel(sum: number): string {
+  if (sum < 7) return 'CHHOTA (2–6)';
+  if (sum === 7) return 'LUCKY 7';
+  return 'BADA (8–12)';
+}
+
 /**
  * Encodes (die1, die2) into a valid Firestore GamePeriod price (10000..99999)
  * so roll history can reconstruct exact dice faces even after page reload.
@@ -58,9 +69,93 @@ export function encodeDicePrice(die1: number, die2: number, winningNumber: numbe
   return 41000 + die1 * 100 + die2 * 10 + winningNumber;
 }
 
-export function decodeDiceFromOrder(bet: BetOrder): { die1: number; die2: number; sum: number } {
+export function decodeDicePrice(
+  price?: number
+): { die1: number; die2: number; sum: number } | null {
+  if (typeof price !== 'number' || !Number.isFinite(price)) return null;
+  const rounded = Math.round(price);
+  if (rounded < 41110 || rounded > 41669) return null;
+  const offset = rounded - 41000;
+  const die1 = Math.floor(offset / 100);
+  const die2 = Math.floor((offset % 100) / 10);
+  if (die1 < 1 || die1 > 6 || die2 < 1 || die2 > 6) return null;
+  return { die1, die2, sum: die1 + die2 };
+}
+
+export function getSandboxDicePeriodPriceMap(): Record<string, number> {
+  const map: Record<string, number> = {};
+  try {
+    const state = loadSandboxState();
+    const list = state.periods?.[DICE_MODE] || [];
+    for (const p of list) {
+      if (p.periodId && typeof p.price === 'number') {
+        map[p.periodId] = p.price;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return map;
+}
+
+export function subscribeDicePeriodPriceMap(
+  enabled: boolean,
+  onData: (map: Record<string, number>) => void
+): () => void {
+  if (!enabled || !isFirebaseConfigured || !db) {
+    onData({});
+    return () => undefined;
+  }
+  const q = query(
+    collection(db, 'periods'),
+    where('mode', '==', DICE_MODE),
+    limit(80)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const map: Record<string, number> = {};
+      snap.docs.forEach((d) => {
+        const data = d.data() as GamePeriod;
+        if (data.periodId && typeof data.price === 'number') {
+          map[data.periodId] = data.price;
+        }
+      });
+      onData(map);
+    },
+    (err) => {
+      console.warn('Dice period price lookup warning:', err);
+    }
+  );
+}
+
+export function decodeDiceFromOrder(
+  bet: BetOrder,
+  periodPriceMap?: Record<string, number>
+): { die1: number; die2: number; sum: number; exact: boolean } {
+  // 1) Primary source of truth: exact dice saved directly on BetOrder
+  if (
+    typeof bet.diceDie1 === 'number' &&
+    typeof bet.diceDie2 === 'number' &&
+    bet.diceDie1 >= 1 &&
+    bet.diceDie1 <= 6 &&
+    bet.diceDie2 >= 1 &&
+    bet.diceDie2 <= 6
+  ) {
+    const die1 = Math.round(bet.diceDie1);
+    const die2 = Math.round(bet.diceDie2);
+    return { die1, die2, sum: die1 + die2, exact: true };
+  }
+
+  // 2) Secondary exact source for older rolls: encoded GamePeriod price
+  const priceFromMap = periodPriceMap?.[bet.periodId];
+  const decodedFromPrice = decodeDicePrice(priceFromMap);
+  if (decodedFromPrice) {
+    return { ...decodedFromPrice, exact: true };
+  }
+
+  // 3) Legacy fallback only if neither dice fields nor period price exist
   const num = typeof bet.winningNumber === 'number' ? bet.winningNumber : 5;
-  // Recover deterministic visual pair matching the outcome category from displayPeriod hash
   const outcome: DiceChoice =
     num === 0 || num === 5 ? 'seven' : num % 2 === 1 ? 'up' : 'down';
   const pool: [number, number][] = [];
@@ -73,7 +168,7 @@ export function decodeDiceFromOrder(bet: BetOrder): { die1: number; die2: number
   }
   const seed = bet.betId.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   const [die1, die2] = pool[seed % pool.length] || [3, 4];
-  return { die1, die2, sum: die1 + die2 };
+  return { die1, die2, sum: die1 + die2, exact: false };
 }
 
 export function calculateDiceWin(
@@ -217,6 +312,8 @@ export async function playLuckyDiceRoll(params: {
       status: won ? 'won' : 'lost',
       payout,
       winningNumber,
+      diceDie1: die1,
+      diceDie2: die2,
       createdAt: nowIso,
       settledAt: nowIso,
     };
@@ -264,7 +361,7 @@ export async function playLuckyDiceRoll(params: {
       updatedAt: nowIso,
     };
     state.bets = [bet, ...state.bets];
-    state.periods[DICE_MODE] = [period, ...(state.periods[DICE_MODE] || [])].slice(0, 30);
+    state.periods[DICE_MODE] = [period, ...(state.periods[DICE_MODE] || [])].slice(0, 60);
     state.transactions = [...nextTxs, ...state.transactions].slice(0, 50);
     saveSandboxState(state);
 
@@ -300,6 +397,9 @@ export async function playLuckyDiceRoll(params: {
         throw new Error('Wallet profile not found.');
       }
       const userData = userSnap.data() as UserWallet;
+      if (userData.blocked) {
+        throw new Error(userData.blockedReason || 'Your account has been temporarily blocked.');
+      }
       if (userData.balance < totalAmount) {
         throw new Error('Insufficient wallet balance. Please recharge.');
       }
@@ -367,6 +467,8 @@ export async function playLuckyDiceRoll(params: {
         status: won ? 'won' : 'lost',
         payout,
         winningNumber,
+        diceDie1: die1,
+        diceDie2: die2,
         settledAt: serverTimestamp(),
       });
 
@@ -409,6 +511,8 @@ export async function playLuckyDiceRoll(params: {
       status: won ? 'won' : 'lost',
       payout,
       winningNumber,
+      diceDie1: die1,
+      diceDie2: die2,
       createdAt: new Date().toISOString(),
       settledAt: new Date().toISOString(),
     };
@@ -431,7 +535,8 @@ export async function playLuckyDiceRoll(params: {
       error instanceof Error &&
       (error.message.includes('Insufficient wallet') ||
         error.message.includes('Minimum amount') ||
-        error.message.includes('Maximum amount'))
+        error.message.includes('Maximum amount') ||
+        error.message.toLowerCase().includes('blocked'))
     ) {
       throw error;
     }

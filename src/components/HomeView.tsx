@@ -1,19 +1,124 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Car,
+  CircleDot,
   Coins,
+  Crosshair,
+  Crown,
+  CupSoda,
   Dices,
-  ShieldCheck,
+  Fish,
+  Flag,
+  Flame,
+  Gamepad2,
+  Gem,
+  Gift,
+  Hash,
+  Layers,
+  Palette,
+  Plane,
+  RefreshCw,
+  Rocket,
+  Scissors,
+  Shield,
+  Spade,
+  Sparkles,
+  Swords,
+  Target,
+  Ticket,
+  TrendingUp,
   Trophy,
   Wallet,
 } from 'lucide-react';
 import { GAME_MODES, PeriodClockState } from '../services/gameEngine';
 import { recordUserGameOpened } from '../services/adminUserService';
+import {
+  ARCADE_CATEGORIES,
+  ARCADE_GAMES,
+  ArcadeGameCategory,
+  ArcadeGameSlug,
+} from '../services/instantGameCatalog';
 import { BetOrder, GameMode, ToastKind } from '../types/game';
 import { CoinTossGame } from './CoinTossGame';
 import { LuckyDiceGame } from './LuckyDiceGame';
+import { ArcadeGameRouter } from './games/ArcadeGameRouter';
 
-type InstantGameKey = 'coin' | 'dice' | null;
+type InstantGameKey = 'coin' | 'dice' | ArcadeGameSlug | null;
+
+function ArcadeIcon({ slug }: { slug: ArcadeGameSlug }) {
+  const cls = 'w-5 h-5';
+  switch (slug) {
+    case 'live_aviator':
+      return <Plane className={cls} />;
+    case 'chicken_road':
+      return <Car className={cls} />;
+    case 'aviator':
+      return <Rocket className={cls} />;
+    case 'mines':
+      return <Gem className={cls} />;
+    case 'wheel':
+      return <RefreshCw className={cls} />;
+    case 'dragon':
+      return <Flame className={cls} />;
+    case 'andar':
+      return <Spade className={cls} />;
+    case 'hilo':
+      return <TrendingUp className={cls} />;
+    case 'roulette':
+      return <CircleDot className={cls} />;
+    case 'rps':
+      return <Scissors className={cls} />;
+    case 'cups':
+      return <CupSoda className={cls} />;
+    case 'slots':
+      return <Sparkles className={cls} />;
+    case 'plinko':
+      return <CircleDot className={cls} />;
+    case 'tower':
+      return <Layers className={cls} />;
+    case 'keno':
+      return <Hash className={cls} />;
+    case 'hilo_dice':
+      return <Dices className={cls} />;
+    case 'triple_dice':
+      return <Dices className={cls} />;
+    case 'scratch':
+      return <Ticket className={cls} />;
+    case 'teen_patti':
+      return <Crown className={cls} />;
+    case 'baccarat':
+      return <Spade className={cls} />;
+    case 'lucky7_card':
+      return <Sparkles className={cls} />;
+    case 'color_card':
+      return <Palette className={cls} />;
+    case 'war':
+      return <Swords className={cls} />;
+    case 'blackjack':
+      return <Shield className={cls} />;
+    case 'limbo':
+      return <TrendingUp className={cls} />;
+    case 'goal':
+      return <Target className={cls} />;
+    case 'dart':
+      return <Crosshair className={cls} />;
+    case 'balloon':
+      return <Flame className={cls} />;
+    case 'treasure':
+      return <Gift className={cls} />;
+    case 'jhandi':
+      return <Crown className={cls} />;
+    case 'matka_pick':
+      return <Hash className={cls} />;
+    case 'color_blast':
+      return <Palette className={cls} />;
+    case 'horse_race':
+      return <Flag className={cls} />;
+    case 'fish_catch':
+      return <Fish className={cls} />;
+  }
+}
 
 interface HomeViewProps {
   uid: string | null;
@@ -39,15 +144,24 @@ export function HomeView({
   onToast,
 }: HomeViewProps) {
   const [activeInstantGame, setActiveInstantGame] = useState<InstantGameKey>(null);
+  const [category, setCategory] = useState<ArcadeGameCategory>('all');
 
-  const openInstantGame = (key: 'coin' | 'dice') => {
+  const openInstantGame = (key: 'coin' | 'dice' | ArcadeGameSlug) => {
     setActiveInstantGame(key);
     void recordUserGameOpened(
       uid,
       memberId,
-      key === 'coin' ? 'coin_toss' : 'lucky_dice'
+      key === 'coin' ? 'coin_toss' : key === 'dice' ? 'lucky_dice' : key
     );
   };
+
+  const filteredGames = useMemo(() => {
+    const gridPool = ARCADE_GAMES.filter(
+      (g) => g.slug !== 'live_aviator' && g.slug !== 'chicken_road'
+    );
+    if (category === 'all') return gridPool;
+    return gridPool.filter((g) => g.category === category);
+  }, [category]);
 
   return (
     <div className="space-y-5">
@@ -84,7 +198,7 @@ export function HomeView({
         </div>
       </section>
 
-      {/* Prediction Arena — Clean 3D Game Launchers */}
+      {/* Prediction Arena — Featured Live & 3D Game Launchers */}
       <section className="space-y-3">
         <div className="flex items-center justify-between px-1">
           <h2 className="text-sm font-extrabold text-slate-900">Prediction Arena</h2>
@@ -94,6 +208,72 @@ export function HomeView({
         </div>
 
         <div className="grid grid-cols-1 gap-3">
+          {/* Featured Live Aviator Plane Crash Launcher */}
+          <button
+            type="button"
+            onClick={() => openInstantGame('live_aviator')}
+            className="relative overflow-hidden text-left bg-gradient-to-br from-[#2B0811] via-[#590F22] to-[#1A0D1F] text-white rounded-3xl p-4 sm:p-5 border-b-[4px] border-[#160408] shadow-[0_14px_30px_-10px_rgba(89,15,34,0.58)] ring-1 ring-rose-300/25 transition-all flex items-center justify-between gap-4 group active:translate-y-[2px] active:border-b-[2px] cursor-pointer"
+          >
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -right-8 -top-10 w-36 h-36 rounded-full bg-rose-500/25 blur-2xl"
+            />
+            <div className="relative flex items-center gap-3.5 min-w-0">
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-rose-300 via-red-500 to-rose-700 text-white flex items-center justify-center shrink-0 border-b-[3px] border-red-950 shadow-[0_6px_16px_-4px_rgba(244,63,94,0.65)]">
+                <Plane className="w-6 h-6 -rotate-12" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <p className="text-base font-extrabold text-white truncate">
+                    Live Aviator · Plane
+                  </p>
+                  <span className="px-2 py-0.5 rounded-lg bg-amber-400/25 text-amber-200 ring-1 ring-amber-300/45 text-[10px] font-extrabold shrink-0">
+                    LIVE · ∞
+                  </span>
+                </div>
+                <p className="text-xs text-rose-200/90 mt-0.5 truncate">
+                  Dual Bet JetX · 1000×–2000×+ live sound
+                </p>
+              </div>
+            </div>
+            <div className="relative w-10 h-10 rounded-2xl bg-white/15 group-hover:bg-rose-400 group-hover:text-slate-950 text-white flex items-center justify-center transition-colors shrink-0">
+              <ArrowRight className="w-4 h-4" />
+            </div>
+          </button>
+
+          {/* Featured Chicken Road Highway Launcher */}
+          <button
+            type="button"
+            onClick={() => openInstantGame('chicken_road')}
+            className="relative overflow-hidden text-left bg-gradient-to-br from-[#162B1A] via-[#1F3A22] to-[#1F2937] text-white rounded-3xl p-4 sm:p-5 border-b-[4px] border-[#0C190F] shadow-[0_14px_30px_-10px_rgba(22,43,26,0.58)] ring-1 ring-amber-300/25 transition-all flex items-center justify-between gap-4 group active:translate-y-[2px] active:border-b-[2px] cursor-pointer"
+          >
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -right-8 -top-10 w-36 h-36 rounded-full bg-amber-400/20 blur-2xl"
+            />
+            <div className="relative flex items-center gap-3.5 min-w-0">
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-amber-300 via-yellow-400 to-orange-500 text-slate-950 flex items-center justify-center shrink-0 border-b-[3px] border-amber-800 shadow-[0_6px_16px_-4px_rgba(250,204,21,0.55)]">
+                <Car className="w-6 h-6" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <p className="text-base font-extrabold text-white truncate">
+                    Chicken Road · Highway
+                  </p>
+                  <span className="px-2 py-0.5 rounded-lg bg-amber-400/25 text-amber-200 ring-1 ring-amber-300/45 text-[10px] font-extrabold shrink-0">
+                    NEW · 9×
+                  </span>
+                </div>
+                <p className="text-xs text-emerald-100/90 mt-0.5 truncate">
+                  Gaadi &amp; murga sound · Road paar karo aur jeeto
+                </p>
+              </div>
+            </div>
+            <div className="relative w-10 h-10 rounded-2xl bg-white/15 group-hover:bg-amber-400 group-hover:text-slate-950 text-white flex items-center justify-center transition-colors shrink-0">
+              <ArrowRight className="w-4 h-4" />
+            </div>
+          </button>
+
           {/* Parity Launcher */}
           {GAME_MODES.map((mode) => (
             <button
@@ -184,33 +364,66 @@ export function HomeView({
         </div>
       </section>
 
-      {/* Parity Payout Matrix */}
-      <section className="bg-white rounded-3xl p-5 shadow-[0_6px_20px_-10px_rgba(15,23,42,0.12)] ring-1 ring-slate-200/80">
-        <div className="flex items-center gap-2 mb-4">
-          <ShieldCheck className="w-4 h-4 text-emerald-600" />
-          <h2 className="text-sm font-extrabold text-slate-900">Parity Payout Multipliers</h2>
+      {/* Instant Arcade Games Catalog (32 + Live Aviator = 33 arcade, 36 total) */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between px-1">
+          <h2 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
+            <Gamepad2 className="w-4 h-4 text-emerald-600" />
+            <span>Instant Games ({filteredGames.length})</span>
+          </h2>
+          <span className="text-xs font-medium text-slate-500">Full Screen · Sound On</span>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
-          <div className="rounded-2xl bg-emerald-50/80 p-3.5 ring-1 ring-emerald-100">
-            <p className="text-xs font-bold text-emerald-900">Green (1,3,7,9)</p>
-            <p className="mt-1 text-xl font-extrabold font-mono tabular-nums text-emerald-700">2.0x</p>
-            <p className="text-[11px] text-emerald-700/80 mt-0.5">1.5x when 5 hits</p>
-          </div>
-          <div className="rounded-2xl bg-rose-50/80 p-3.5 ring-1 ring-rose-100">
-            <p className="text-xs font-bold text-rose-900">Red (2,4,6,8)</p>
-            <p className="mt-1 text-xl font-extrabold font-mono tabular-nums text-rose-700">2.0x</p>
-            <p className="text-[11px] text-rose-700/80 mt-0.5">1.5x when 0 hits</p>
-          </div>
-          <div className="rounded-2xl bg-violet-50/80 p-3.5 ring-1 ring-violet-100">
-            <p className="text-xs font-bold text-violet-900">Violet (0 or 5)</p>
-            <p className="mt-1 text-xl font-extrabold font-mono tabular-nums text-violet-700">4.5x</p>
-            <p className="text-[11px] text-violet-700/80 mt-0.5">Dual-color bonus</p>
-          </div>
-          <div className="rounded-2xl bg-slate-100/80 p-3.5 ring-1 ring-slate-200/70">
-            <p className="text-xs font-bold text-slate-900">Exact Digit (0–9)</p>
-            <p className="mt-1 text-xl font-extrabold font-mono tabular-nums text-slate-900">9.0x</p>
-            <p className="text-[11px] text-slate-500 mt-0.5">Single digit match</p>
-          </div>
+
+        {/* Category Filter Bar */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+          {ARCADE_CATEGORIES.map((cat) => {
+            const active = category === cat.id;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setCategory(cat.id)}
+                className={`min-h-[36px] px-3.5 rounded-xl text-xs font-extrabold whitespace-nowrap transition-all shrink-0 cursor-pointer border-b-[2px] ${
+                  active
+                    ? 'bg-[#0F2537] text-white border-emerald-500 shadow-xs'
+                    : 'bg-white text-slate-600 hover:text-slate-900 border-slate-200 ring-1 ring-slate-200/80'
+                }`}
+              >
+                {cat.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          {filteredGames.map((game) => (
+            <button
+              key={game.slug}
+              type="button"
+              onClick={() => openInstantGame(game.slug)}
+              className={`relative overflow-hidden text-left ${game.cardBgClass} text-white rounded-3xl p-3.5 border-b-[4px] ${game.borderClass} shadow-[0_10px_22px_-10px_rgba(10,16,30,0.48)] ring-1 ring-white/12 transition-all flex flex-col justify-between gap-3 min-h-[126px] active:translate-y-[2px] active:border-b-[2px] cursor-pointer group`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div
+                  className={`w-10 h-10 rounded-2xl ${game.iconBgClass} flex items-center justify-center shrink-0 border-b-[3px] shadow-md group-hover:scale-105 transition-transform`}
+                >
+                  <ArcadeIcon slug={game.slug} />
+                </div>
+                <span className="text-[11px] font-black font-mono tabular-nums text-amber-200">
+                  {game.maxMultLabel}
+                </span>
+              </div>
+
+              <div className="min-w-0">
+                <p className="text-sm font-extrabold text-white truncate leading-tight">
+                  {game.shortTitle}
+                </p>
+                <p className="text-[11px] text-slate-200/80 mt-0.5 truncate">
+                  {game.tagline}
+                </p>
+              </div>
+            </button>
+          ))}
         </div>
       </section>
 
@@ -238,6 +451,21 @@ export function HomeView({
           onToast={onToast}
         />
       )}
+
+      {activeInstantGame &&
+        activeInstantGame !== 'coin' &&
+        activeInstantGame !== 'dice' && (
+          <ArcadeGameRouter
+            slug={activeInstantGame}
+            uid={uid}
+            balance={balance}
+            serviceFeePercent={serviceFeePercent}
+            bets={bets}
+            onClose={() => setActiveInstantGame(null)}
+            onRecharge={onRecharge}
+            onToast={onToast}
+          />
+        )}
     </div>
   );
 }

@@ -27,22 +27,39 @@ import {
 import { round2 } from './gameEngine';
 import { loadSandboxState, saveSandboxState } from './sandboxStore';
 import { AdminTrafficUser, toMillis } from './walletService';
+import { ARCADE_GAME_MAP, ArcadeGameSlug, getArcadeSlugFromBetId } from './instantGameCatalog';
 
-export type TrackedGameKey = 'parity' | 'coin_toss' | 'lucky_dice';
+export type TrackedGameKey = 'parity' | 'coin_toss' | 'lucky_dice' | ArcadeGameSlug;
 
 export function getTrackedGameLabel(key?: string): string {
   if (key === 'parity') return 'Parity (1 Min)';
   if (key === 'coin_toss') return 'Head / Tail · Coin Toss';
   if (key === 'lucky_dice') return 'Lucky Dice · 7 Up Down';
+  if (key && key in ARCADE_GAME_MAP) {
+    return ARCADE_GAME_MAP[key as ArcadeGameSlug].title;
+  }
   return 'Not opened yet';
 }
 
-export function getBetGameLabel(mode: string): { label: string; badgeClass: string } {
+export function getBetGameLabel(
+  mode: string,
+  betId?: string
+): { label: string; badgeClass: string } {
   if (mode === 'sapre') {
     return { label: 'Coin Toss', badgeClass: 'bg-amber-100 text-amber-900 ring-amber-200' };
   }
   if (mode === 'bcone') {
     return { label: 'Lucky Dice', badgeClass: 'bg-violet-100 text-violet-900 ring-violet-200' };
+  }
+  if (mode === 'emred') {
+    const slug = getArcadeSlugFromBetId(betId);
+    if (slug) {
+      return {
+        label: ARCADE_GAME_MAP[slug].shortTitle,
+        badgeClass: 'bg-sky-100 text-sky-900 ring-sky-200',
+      };
+    }
+    return { label: 'Arcade', badgeClass: 'bg-sky-100 text-sky-900 ring-sky-200' };
   }
   return { label: 'Parity', badgeClass: 'bg-emerald-100 text-emerald-900 ring-emerald-200' };
 }
@@ -50,9 +67,13 @@ export function getBetGameLabel(mode: string): { label: string; badgeClass: stri
 // Track last written game per user so switching games ALWAYS updates Firestore immediately
 const lastWrittenGameByKey = new Map<string, { game: TrackedGameKey; at: number }>();
 
-export function gameKeyFromMode(mode: string): TrackedGameKey {
+export function gameKeyFromMode(mode: string, betId?: string): TrackedGameKey {
   if (mode === 'sapre') return 'coin_toss';
   if (mode === 'bcone') return 'lucky_dice';
+  if (mode === 'emred') {
+    const slug = getArcadeSlugFromBetId(betId);
+    if (slug) return slug;
+  }
   return 'parity';
 }
 
@@ -149,6 +170,22 @@ export async function syncMemberGameLogToFirestore(
   if (typeof bet.winningNumber === 'number') {
     payload.winningNumber = bet.winningNumber;
   }
+  if (
+    typeof bet.diceDie1 === 'number' &&
+    Number.isInteger(bet.diceDie1) &&
+    bet.diceDie1 >= 1 &&
+    bet.diceDie1 <= 6
+  ) {
+    payload.diceDie1 = bet.diceDie1;
+  }
+  if (
+    typeof bet.diceDie2 === 'number' &&
+    Number.isInteger(bet.diceDie2) &&
+    bet.diceDie2 >= 1 &&
+    bet.diceDie2 <= 6
+  ) {
+    payload.diceDie2 = bet.diceDie2;
+  }
   if (settledAtStr) {
     payload.settledAt = settledAtStr;
   }
@@ -156,7 +193,7 @@ export async function syncMemberGameLogToFirestore(
   try {
     await setDoc(doc(db, 'memberAccounts', memberId10, 'gameLogs', bet.betId), payload);
     // Force immediate last-played game update on memberAccounts doc
-    await recordUserGameOpened(null, memberId10, gameKeyFromMode(bet.mode), true);
+    await recordUserGameOpened(null, memberId10, gameKeyFromMode(bet.mode, bet.betId), true);
   } catch (err) {
     console.warn('Member gameLog sync warning:', err);
   }

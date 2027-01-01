@@ -40,6 +40,7 @@ export interface UserWallet {
   balance: number;
   totalDeposited: number;
   totalWithdrawn: number;
+  mobile?: string;
   address?: string;
   city?: string;
   pincode?: string;
@@ -92,6 +93,8 @@ export interface BetOrder {
   status: BetStatus;
   payout: number;
   winningNumber?: number;
+  diceDie1?: number;
+  diceDie2?: number;
   createdAt?: unknown;
   settledAt?: unknown;
 }

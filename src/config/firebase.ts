@@ -6,7 +6,13 @@
  * `/firebase-applet-config.json` with your project credentials.
  */
 import { initializeApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  setPersistence,
+  type Auth,
+} from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -39,6 +45,9 @@ let dbInstance: Firestore | null = null;
 if (isFirebaseConfigured) {
   app = initializeApp(firebaseConfig);
   authInstance = getAuth(app);
+  setPersistence(authInstance, browserLocalPersistence).catch(() => {
+    // Fallback if browser restricts localStorage persistence
+  });
   dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
 

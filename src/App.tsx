@@ -3,7 +3,11 @@ import { Ban, Headphones, Home, LogIn, LogOut, Settings, Shield, Trophy, User, W
 import { SANDBOX_UID, testFirestoreConnection } from './config/firebase';
 import {
   AuthSessionState,
+  clearMemberSession,
+  loadSavedMemberSession,
   MemberSession,
+  refreshMemberSessionFromRemote,
+  saveMemberSession,
   signOutUser,
   subscribeAuthState,
 } from './services/authService';
@@ -91,7 +95,9 @@ function ArkingWinApp() {
     user: null,
     isAdmin: false,
   });
-  const [memberSession, setMemberSession] = useState<MemberSession | null>(null);
+  const [memberSession, setMemberSession] = useState<MemberSession | null>(() =>
+    loadSavedMemberSession()
+  );
 
   const [wallet, setWallet] = useState<UserWallet>(ZERO_WALLET);
   const [memberBlockState, setMemberBlockState] = useState<RemoteBlockState | null>(null);
@@ -156,9 +162,11 @@ function ArkingWinApp() {
   // Scope local wallet when logged in with a 10-digit Member ID
   useEffect(() => {
     if (authSession.user) {
+      clearMemberSession();
       setMemberSession(null);
       setSandboxScope(null);
     } else if (memberSession) {
+      saveMemberSession(memberSession);
       setSandboxScope({
         id: memberSession.userId10,
         displayName: memberSession.displayName,
@@ -171,6 +179,20 @@ function ArkingWinApp() {
       setSandboxScope(null);
     }
   }, [authSession.user, memberSession]);
+
+  // Silently refresh saved Member ID profile details from Firestore once on startup
+  const didRefreshMemberRef = useRef(false);
+  useEffect(() => {
+    if (didRefreshMemberRef.current || !memberSession || authSession.user) return;
+    didRefreshMemberRef.current = true;
+    void refreshMemberSessionFromRemote(memberSession).then((fresh) => {
+      if (fresh) {
+        setMemberSession((cur) =>
+          cur && cur.userId10 === fresh.userId10 ? fresh : cur
+        );
+      }
+    });
+  }, [memberSession, authSession.user]);
 
   // Force-close Admin drawer whenever active user is not verified admin
   useEffect(() => {
@@ -489,6 +511,7 @@ function ArkingWinApp() {
       <>
         <AuthGateView
           onMemberLogin={(session) => {
+            saveMemberSession(session);
             setNavTab('home');
             setMemberSession(session);
           }}
@@ -555,6 +578,7 @@ function ArkingWinApp() {
                 if (authSession.user) {
                   await signOutUser();
                 } else {
+                  clearMemberSession();
                   setMemberSession(null);
                 }
               }}
@@ -782,7 +806,10 @@ function ArkingWinApp() {
                 setSettingsOpen(true);
               }}
               onOpenSupport={() => setSupportModalOpen(true)}
-              onMemberLogout={() => setMemberSession(null)}
+              onMemberLogout={() => {
+                clearMemberSession();
+                setMemberSession(null);
+              }}
               onToast={pushToast}
             />
           </div>
@@ -866,7 +893,19 @@ function ArkingWinApp() {
         uid={activeUid}
         memberSession={memberSession}
         wallet={wallet}
-        onMemberSessionUpdate={(updated) => setMemberSession(updated)}
+        onMemberSessionUpdate={(updated) => {
+          saveMemberSession(updated);
+          setMemberSession(updated);
+        }}
+        onSignOut={async () => {
+          setSettingsOpen(false);
+          if (authSession.user) {
+            await signOutUser();
+          } else {
+            clearMemberSession();
+            setMemberSession(null);
+          }
+        }}
         onClose={() => setSettingsOpen(false)}
         onToast={pushToast}
       />

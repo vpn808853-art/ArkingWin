@@ -233,6 +233,9 @@ export async function playCoinTossFlip(params: {
         throw new Error('Wallet profile not found.');
       }
       const userData = userSnap.data() as UserWallet;
+      if (userData.blocked) {
+        throw new Error(userData.blockedReason || 'Your account has been temporarily blocked.');
+      }
       if (userData.balance < totalAmount) {
         throw new Error('Insufficient wallet balance. Please recharge.');
       }
@@ -363,7 +366,8 @@ export async function playCoinTossFlip(params: {
       error instanceof Error &&
       (error.message.includes('Insufficient wallet') ||
         error.message.includes('Minimum amount') ||
-        error.message.includes('Maximum amount'))
+        error.message.includes('Maximum amount') ||
+        error.message.toLowerCase().includes('blocked'))
     ) {
       throw error;
     }

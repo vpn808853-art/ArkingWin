@@ -34,6 +34,8 @@ import {
   subscribeUserHistoryForAdmin,
 } from '../services/adminUserService';
 import { AdminTrafficUser, toMillis } from '../services/walletService';
+import { colorToCoinSide, numberToCoinSide } from '../services/coinTossService';
+import { colorToDiceChoice } from '../services/luckyDiceService';
 import { ToastKind } from '../types/game';
 import { PaymentMethodTag } from './PaymentMethodIcon';
 
@@ -150,6 +152,7 @@ export function AdminUsersTab({
       parity: { count: 0, amount: 0 },
       coin: { count: 0, amount: 0 },
       dice: { count: 0, amount: 0 },
+      arcade: { count: 0, amount: 0 },
     };
     for (const b of history.bets) {
       totalBetAmt += b.totalAmount || 0;
@@ -165,6 +168,9 @@ export function AdminUsersTab({
       } else if (b.mode === 'bcone') {
         byGame.dice.count++;
         byGame.dice.amount += b.totalAmount || 0;
+      } else if (b.mode === 'emred') {
+        byGame.arcade.count++;
+        byGame.arcade.amount += b.totalAmount || 0;
       } else {
         byGame.parity.count++;
         byGame.parity.amount += b.totalAmount || 0;
@@ -389,7 +395,7 @@ export function AdminUsersTab({
           </div>
 
           {/* Games Played Breakdown */}
-          <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-center text-[10px]">
             <div className="rounded-xl bg-emerald-500/18 ring-1 ring-emerald-400/30 p-2">
               <p className="font-bold text-emerald-200 flex items-center justify-center gap-1">
                 <Trophy className="w-3 h-3" />
@@ -424,6 +430,18 @@ export function AdminUsersTab({
               </p>
               <p className="text-violet-200/80 font-mono">
                 ₹{betStats.byGame.dice.amount.toFixed(0)}
+              </p>
+            </div>
+            <div className="rounded-xl bg-sky-500/18 ring-1 ring-sky-400/30 p-2">
+              <p className="font-bold text-sky-200 flex items-center justify-center gap-1">
+                <Gamepad2 className="w-3 h-3" />
+                <span>Arcade (10)</span>
+              </p>
+              <p className="font-extrabold font-mono text-white text-xs mt-0.5">
+                {betStats.byGame.arcade.count} plays
+              </p>
+              <p className="text-sky-200/80 font-mono">
+                ₹{betStats.byGame.arcade.amount.toFixed(0)}
               </p>
             </div>
           </div>
@@ -686,9 +704,30 @@ export function AdminUsersTab({
                 </p>
               ) : (
                 history.bets.map((b) => {
-                  const gameMeta = getBetGameLabel(b.mode);
+                  const gameMeta = getBetGameLabel(b.mode, b.betId);
                   const won = b.status === 'won';
                   const lost = b.status === 'lost';
+                  let pickLabel = b.selectionValue.toUpperCase();
+                  let resultLabel = '';
+                  if (b.mode === 'sapre') {
+                    pickLabel = colorToCoinSide(b.selectionValue).toUpperCase();
+                    if (typeof b.winningNumber === 'number') {
+                      resultLabel = `→ ${numberToCoinSide(b.winningNumber).toUpperCase()}`;
+                    }
+                  } else if (b.mode === 'bcone') {
+                    const pick = colorToDiceChoice(b.selectionValue);
+                    pickLabel = pick === 'down' ? 'CHHOTA (2–6)' : pick === 'seven' ? 'LUCKY 7' : 'BADA (8–12)';
+                    if (
+                      typeof b.diceDie1 === 'number' &&
+                      typeof b.diceDie2 === 'number'
+                    ) {
+                      resultLabel = `→ ${b.diceDie1}+${b.diceDie2}=${b.diceDie1 + b.diceDie2}`;
+                    }
+                  } else if (b.mode === 'emred') {
+                    pickLabel = b.selectionValue.replace(':', ' ').toUpperCase();
+                  } else if (typeof b.winningNumber === 'number') {
+                    resultLabel = `→ #${b.winningNumber}`;
+                  }
                   return (
                     <div
                       key={b.betId}
@@ -702,8 +741,13 @@ export function AdminUsersTab({
                             {gameMeta.label}
                           </span>
                           <span className="font-mono font-bold text-slate-700 uppercase">
-                            {b.selectionValue}
+                            {pickLabel}
                           </span>
+                          {resultLabel && (
+                            <span className="font-mono font-extrabold text-slate-900">
+                              {resultLabel}
+                            </span>
+                          )}
                           <span className="text-slate-500 font-mono">
                             ₹{b.totalAmount.toFixed(0)}
                           </span>
