@@ -43,6 +43,12 @@ export interface UserWallet {
   address?: string;
   city?: string;
   pincode?: string;
+  blocked?: boolean;
+  blockedReason?: string;
+  blockedAt?: string;
+  lastGameOpened?: string;
+  lastGameOpenedAt?: string;
+  lastActiveAt?: string;
   lastWinBetId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;

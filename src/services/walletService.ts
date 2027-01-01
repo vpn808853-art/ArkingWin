@@ -38,6 +38,14 @@ export interface AdminTrafficUser {
   balance: number;
   totalDeposited: number;
   totalWithdrawn: number;
+  address?: string;
+  city?: string;
+  pincode?: string;
+  blocked?: boolean;
+  blockedReason?: string;
+  blockedAt?: string;
+  lastGameOpened?: string;
+  lastGameOpenedAt?: string;
   createdAtMs: number;
   lastActiveAtMs: number;
 }
@@ -196,7 +204,7 @@ export async function placeBetAtomic(params: PlaceBetParams): Promise<BetOrder> 
 
     const bet: BetOrder = {
       betId,
-      userId: SANDBOX_UID,
+      userId: state.wallet.uid || SANDBOX_UID,
       periodId: params.periodId,
       displayPeriod: params.displayPeriod,
       mode: params.mode,
@@ -214,7 +222,7 @@ export async function placeBetAtomic(params: PlaceBetParams): Promise<BetOrder> 
 
     const tx: WalletTransaction = {
       txId,
-      userId: SANDBOX_UID,
+      userId: state.wallet.uid || SANDBOX_UID,
       type: 'bet',
       amount: -totalAmount,
       balanceAfter: newBalance,
@@ -231,6 +239,11 @@ export async function placeBetAtomic(params: PlaceBetParams): Promise<BetOrder> 
     state.bets = [bet, ...state.bets];
     state.transactions = [tx, ...state.transactions].slice(0, 50);
     saveSandboxState(state);
+
+    if (state.wallet.uid && /^[0-9]{10}$/.test(state.wallet.uid)) {
+      const memberUid = state.wallet.uid;
+      void import('./adminUserService').then((m) => m.syncMemberGameLogToFirestore(memberUid, bet));
+    }
     return bet;
   }
 
@@ -241,12 +254,15 @@ export async function placeBetAtomic(params: PlaceBetParams): Promise<BetOrder> 
   const txRef = doc(db, 'transactions', txId);
 
   try {
-    return await runTransaction(db, async (transaction) => {
+    const createdBet = await runTransaction(db, async (transaction) => {
       const userSnap = await transaction.get(userRef);
       if (!userSnap.exists()) {
         throw new Error('Wallet profile not found.');
       }
       const userData = userSnap.data() as UserWallet;
+      if (userData.blocked) {
+        throw new Error(userData.blockedReason || 'Your account has been temporarily blocked.');
+      }
       if (userData.balance < totalAmount) {
         throw new Error('Insufficient wallet balance. Please recharge.');
       }
@@ -290,8 +306,17 @@ export async function placeBetAtomic(params: PlaceBetParams): Promise<BetOrder> 
 
       return betDoc;
     });
+
+    void import('./adminUserService').then((m) =>
+      m.recordUserGameOpened(uid, null, m.gameKeyFromMode(params.mode), true)
+    );
+    return createdBet;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('Insufficient wallet')) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Insufficient wallet') ||
+        error.message.toLowerCase().includes('blocked'))
+    ) {
       throw error;
     }
     handleFirestoreError(error, OperationType.WRITE, `bets/${betId}`);
@@ -351,6 +376,13 @@ export async function settleBetAtomic(
     }
 
     saveSandboxState(state);
+    if (state.wallet.uid && /^[0-9]{10}$/.test(state.wallet.uid)) {
+      const memberUid = state.wallet.uid;
+      const settledBet = state.bets[targetIdx];
+      void import('./adminUserService').then((m) =>
+        m.syncMemberGameLogToFirestore(memberUid, settledBet)
+      );
+    }
     return { won, payout };
   }
 
@@ -431,7 +463,16 @@ export async function creditSandboxTestFunds(amount: number): Promise<void> {
   saveSandboxState(state);
 }
 
-export function subscribeMemberRemoteSync(userId10: string): () => void {
+export interface RemoteBlockState {
+  blocked: boolean;
+  blockedReason: string;
+  blockedAt: string;
+}
+
+export function subscribeMemberRemoteSync(
+  userId10: string,
+  onBlockState?: (state: RemoteBlockState) => void
+): () => void {
   if (!isFirebaseConfigured || !db || !/^[0-9]{10}$/.test(userId10)) {
     return () => {};
   }
@@ -448,47 +489,76 @@ export function subscribeMemberRemoteSync(userId10: string): () => void {
         address?: string;
         city?: string;
         pincode?: string;
+        blocked?: boolean;
+        blockedReason?: string;
+        blockedAt?: string;
       };
+
+      const isBlocked = Boolean(remote.blocked);
+      const blockedReason = String(remote.blockedReason || '');
+      const blockedAt = String(remote.blockedAt || '');
+
+      // Always notify React immediately so Block/Unblock locks/unlocks screen in real time
+      if (onBlockState) {
+        onBlockState({ blocked: isBlocked, blockedReason, blockedAt });
+      }
+
       const remoteDeposited = Number(remote.totalDeposited || 0);
       const state = loadSandboxState() as SandboxState & {
         syncedRemoteDeposited?: number;
       };
-      if (state.wallet.uid !== userId10) return;
 
       const prevSynced = Number(state.syncedRemoteDeposited || 0);
-      if (remoteDeposited > prevSynced) {
-        const delta = round2(remoteDeposited - prevSynced);
+      const blockChanged =
+        Boolean(state.wallet.blocked) !== isBlocked ||
+        (state.wallet.blockedReason || '') !== blockedReason;
+      const nameChanged =
+        Boolean(remote.displayName) && remote.displayName !== state.wallet.displayName;
+      const uidNeedsFix = state.wallet.uid !== userId10;
+
+      if (remoteDeposited > prevSynced || blockChanged || nameChanged || uidNeedsFix) {
         const nowIso = new Date().toISOString();
-        const nextBalance = round2(state.wallet.balance + delta);
+        let nextBalance = state.wallet.balance;
+        let nextTotalDep = state.wallet.totalDeposited;
+        if (remoteDeposited > prevSynced) {
+          const delta = round2(remoteDeposited - prevSynced);
+          nextBalance = round2(state.wallet.balance + delta);
+          nextTotalDep = round2(state.wallet.totalDeposited + delta);
+          state.transactions = [
+            {
+              txId: `sync_dep_${Date.now()}`,
+              userId: userId10,
+              type: 'deposit' as const,
+              amount: delta,
+              balanceAfter: nextBalance,
+              referenceId: 'admin_approved',
+              description: 'Approved UPI Deposit',
+              createdAt: nowIso,
+            },
+            ...state.transactions,
+          ].slice(0, 50);
+          state.syncedRemoteDeposited = remoteDeposited;
+        }
         state.wallet = {
           ...state.wallet,
+          uid: userId10,
+          isAnonymous: false,
           balance: nextBalance,
-          totalDeposited: round2(state.wallet.totalDeposited + delta),
+          totalDeposited: nextTotalDep,
           displayName: remote.displayName || state.wallet.displayName,
           address: remote.address ?? state.wallet.address,
           city: remote.city ?? state.wallet.city,
           pincode: remote.pincode ?? state.wallet.pincode,
+          blocked: isBlocked,
+          blockedReason,
+          blockedAt,
           updatedAt: nowIso,
         };
-        state.transactions = [
-          {
-            txId: `sync_dep_${Date.now()}`,
-            userId: userId10,
-            type: 'deposit' as const,
-            amount: delta,
-            balanceAfter: nextBalance,
-            referenceId: 'admin_approved',
-            description: 'Approved UPI Deposit',
-            createdAt: nowIso,
-          },
-          ...state.transactions,
-        ].slice(0, 50);
-        state.syncedRemoteDeposited = remoteDeposited;
         saveSandboxState(state);
       }
     },
-    () => {
-      // Ignore transient listener errors for non-admin member sync
+    (err) => {
+      console.warn('Member remote sync listener warning:', err);
     }
   );
 }
@@ -530,6 +600,14 @@ export function subscribeAdminTrafficUsers(
           balance: Number(raw.balance || 0),
           totalDeposited: Number(raw.totalDeposited || 0),
           totalWithdrawn: Number(raw.totalWithdrawn || 0),
+          address: String(raw.address || ''),
+          city: String(raw.city || ''),
+          pincode: String(raw.pincode || ''),
+          blocked: Boolean(raw.blocked),
+          blockedReason: String(raw.blockedReason || ''),
+          blockedAt: String(raw.blockedAt || ''),
+          lastGameOpened: String(raw.lastGameOpened || ''),
+          lastGameOpenedAt: String(raw.lastGameOpenedAt || ''),
           createdAtMs: createdMs,
           lastActiveAtMs: lastActiveMs,
         };
@@ -547,7 +625,7 @@ export function subscribeAdminTrafficUsers(
       googleList = snap.docs.map((d) => {
         const raw = d.data() as Record<string, unknown>;
         const createdMs = toMillis(raw.createdAt);
-        const updatedMs = toMillis(raw.updatedAt) || createdMs;
+        const updatedMs = toMillis(raw.lastActiveAt) || toMillis(raw.updatedAt) || createdMs;
         return {
           id: String(raw.uid || d.id),
           displayName: String(raw.displayName || 'Google User'),
@@ -556,6 +634,14 @@ export function subscribeAdminTrafficUsers(
           balance: Number(raw.balance || 0),
           totalDeposited: Number(raw.totalDeposited || 0),
           totalWithdrawn: Number(raw.totalWithdrawn || 0),
+          address: String(raw.address || ''),
+          city: String(raw.city || ''),
+          pincode: String(raw.pincode || ''),
+          blocked: Boolean(raw.blocked),
+          blockedReason: String(raw.blockedReason || ''),
+          blockedAt: String(raw.blockedAt || ''),
+          lastGameOpened: String(raw.lastGameOpened || ''),
+          lastGameOpenedAt: String(raw.lastGameOpenedAt || ''),
           createdAtMs: createdMs,
           lastActiveAtMs: updatedMs,
         };

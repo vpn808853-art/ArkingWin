@@ -8,6 +8,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { GAME_MODES, PeriodClockState } from '../services/gameEngine';
+import { recordUserGameOpened } from '../services/adminUserService';
 import { BetOrder, GameMode, ToastKind } from '../types/game';
 import { CoinTossGame } from './CoinTossGame';
 import { LuckyDiceGame } from './LuckyDiceGame';
@@ -16,6 +17,7 @@ type InstantGameKey = 'coin' | 'dice' | null;
 
 interface HomeViewProps {
   uid: string | null;
+  memberId: string | null;
   balance: number;
   serviceFeePercent: number;
   bets: BetOrder[];
@@ -27,6 +29,7 @@ interface HomeViewProps {
 
 export function HomeView({
   uid,
+  memberId,
   balance,
   serviceFeePercent,
   bets,
@@ -36,6 +39,15 @@ export function HomeView({
   onToast,
 }: HomeViewProps) {
   const [activeInstantGame, setActiveInstantGame] = useState<InstantGameKey>(null);
+
+  const openInstantGame = (key: 'coin' | 'dice') => {
+    setActiveInstantGame(key);
+    void recordUserGameOpened(
+      uid,
+      memberId,
+      key === 'coin' ? 'coin_toss' : 'lucky_dice'
+    );
+  };
 
   return (
     <div className="space-y-5">
@@ -115,7 +127,7 @@ export function HomeView({
           {/* Head / Tail · Coin Toss Full-Screen Launcher */}
           <button
             type="button"
-            onClick={() => setActiveInstantGame('coin')}
+            onClick={() => openInstantGame('coin')}
             className="relative overflow-hidden text-left bg-gradient-to-br from-[#07111F] via-[#0D2133] to-[#082E2B] text-white rounded-3xl p-4 sm:p-5 border-b-[4px] border-[#040A12] shadow-[0_12px_26px_-10px_rgba(7,17,31,0.5)] ring-1 ring-white/12 transition-all flex items-center justify-between gap-4 group active:translate-y-[2px] active:border-b-[2px] cursor-pointer"
           >
             <div className="flex items-center gap-3.5 min-w-0">
@@ -144,7 +156,7 @@ export function HomeView({
           {/* Lucky Dice · 7 Up Down Full-Screen Launcher */}
           <button
             type="button"
-            onClick={() => setActiveInstantGame('dice')}
+            onClick={() => openInstantGame('dice')}
             className="relative overflow-hidden text-left bg-gradient-to-br from-[#14102E] via-[#1E1B4B] to-[#312E81] text-white rounded-3xl p-4 sm:p-5 border-b-[4px] border-[#0C091F] shadow-[0_12px_26px_-10px_rgba(20,16,46,0.52)] ring-1 ring-white/12 transition-all flex items-center justify-between gap-4 group active:translate-y-[2px] active:border-b-[2px] cursor-pointer"
           >
             <div className="flex items-center gap-3.5 min-w-0">

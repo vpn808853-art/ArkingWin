@@ -51,6 +51,8 @@ export function setSandboxScope(
   if (scope) {
     current.wallet = {
       ...current.wallet,
+      uid: scope.id,
+      isAnonymous: false,
       displayName: scope.displayName || current.wallet.displayName,
       email: scope.email || current.wallet.email,
       address: scope.address ?? current.wallet.address ?? '',

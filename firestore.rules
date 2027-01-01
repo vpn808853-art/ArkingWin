@@ -48,7 +48,10 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'displayName', 'email', 'isAnonymous',
           'balance', 'totalDeposited', 'totalWithdrawn', 'lastWinBetId',
-          'address', 'city', 'pincode', 'createdAt', 'updatedAt'
+          'address', 'city', 'pincode',
+          'blocked', 'blockedReason', 'blockedAt',
+          'lastGameOpened', 'lastGameOpenedAt', 'lastActiveAt',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
@@ -61,6 +64,12 @@ service cloud.firestore {
         && (!('address' in data) || (data.address is string && data.address.size() <= 240))
         && (!('city' in data) || (data.city is string && data.city.size() <= 80))
         && (!('pincode' in data) || (data.pincode is string && data.pincode.size() <= 16))
+        && (!('blocked' in data) || data.blocked is bool)
+        && (!('blockedReason' in data) || (data.blockedReason is string && data.blockedReason.size() <= 200))
+        && (!('blockedAt' in data) || (data.blockedAt is string && data.blockedAt.size() <= 40))
+        && (!('lastGameOpened' in data) || (data.lastGameOpened is string && data.lastGameOpened.size() <= 40))
+        && (!('lastGameOpenedAt' in data) || (data.lastGameOpenedAt is string && data.lastGameOpenedAt.size() <= 40))
+        && (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 40))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -235,7 +244,10 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'userId10', 'email', 'displayName', 'address', 'city', 'pincode',
           'salt', 'passHash', 'balance', 'totalDeposited', 'totalWithdrawn',
-          'signupMethod', 'lastActiveAt', 'createdAt', 'updatedAt'
+          'signupMethod', 'lastActiveAt',
+          'blocked', 'blockedReason', 'blockedAt',
+          'lastGameOpened', 'lastGameOpenedAt',
+          'createdAt', 'updatedAt'
         ])
         && isValid10DigitId(data.userId10)
         && data.email is string && data.email.size() <= 120
@@ -250,6 +262,11 @@ service cloud.firestore {
         && (!('totalWithdrawn' in data) || (data.totalWithdrawn is number && data.totalWithdrawn >= 0))
         && (!('signupMethod' in data) || data.signupMethod in ['one_click', 'email'])
         && (!('lastActiveAt' in data) || (data.lastActiveAt is string && data.lastActiveAt.size() <= 40))
+        && (!('blocked' in data) || data.blocked is bool)
+        && (!('blockedReason' in data) || (data.blockedReason is string && data.blockedReason.size() <= 200))
+        && (!('blockedAt' in data) || (data.blockedAt is string && data.blockedAt.size() <= 40))
+        && (!('lastGameOpened' in data) || (data.lastGameOpened is string && data.lastGameOpened.size() <= 40))
+        && (!('lastGameOpenedAt' in data) || (data.lastGameOpenedAt is string && data.lastGameOpenedAt.size() <= 40))
         && data.createdAt is string && data.createdAt.size() <= 40
         && data.updatedAt is string && data.updatedAt.size() <= 40;
     }
@@ -274,10 +291,47 @@ service cloud.firestore {
         && incoming().passHash == existing().passHash
         && incoming().createdAt == existing().createdAt
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'updatedAt'])) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'address', 'city', 'pincode', 'lastActiveAt', 'updatedAt']))
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'blocked', 'blockedReason', 'blockedAt', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'address', 'city', 'pincode', 'lastActiveAt', 'lastGameOpened', 'lastGameOpenedAt', 'updatedAt']))
         );
       allow delete: if isAdmin();
+
+      // Live real-time game play logs for 10-digit Member ID players (Admin read/manage)
+      match /gameLogs/{logId} {
+        allow get, list: if isAdmin();
+        allow create, update: if isValid10DigitId(userId10)
+          && isValidId(logId)
+          && exists(/databases/$(database)/documents/memberAccounts/$(userId10))
+          && incoming().keys().hasAll([
+            'betId', 'userId', 'periodId', 'displayPeriod', 'mode',
+            'selectionType', 'selectionValue', 'contractAmount', 'quantity',
+            'totalAmount', 'fee', 'deliveryAmount', 'status', 'payout', 'createdAt'
+          ])
+          && incoming().keys().hasOnly([
+            'betId', 'userId', 'periodId', 'displayPeriod', 'mode',
+            'selectionType', 'selectionValue', 'contractAmount', 'quantity',
+            'totalAmount', 'fee', 'deliveryAmount', 'status', 'payout',
+            'winningNumber', 'createdAt', 'settledAt'
+          ])
+          && incoming().betId == logId
+          && incoming().userId == userId10
+          && isValidId(incoming().periodId)
+          && incoming().displayPeriod is string && incoming().displayPeriod.size() >= 8 && incoming().displayPeriod.size() <= 32
+          && incoming().mode in ['parity', 'sapre', 'bcone', 'emred']
+          && incoming().selectionType in ['color', 'number']
+          && incoming().selectionValue is string && incoming().selectionValue.size() >= 1 && incoming().selectionValue.size() <= 16
+          && incoming().contractAmount is number && incoming().contractAmount >= 1 && incoming().contractAmount <= 100000
+          && incoming().quantity is int && incoming().quantity >= 1 && incoming().quantity <= 100
+          && incoming().totalAmount is number && incoming().totalAmount >= 1 && incoming().totalAmount <= 1000000
+          && incoming().fee is number && incoming().fee >= 0
+          && incoming().deliveryAmount is number && incoming().deliveryAmount >= 0
+          && incoming().status in ['pending', 'won', 'lost']
+          && incoming().payout is number && incoming().payout >= 0 && incoming().payout <= 9000000
+          && (!('winningNumber' in incoming()) || (incoming().winningNumber is int && incoming().winningNumber >= 0 && incoming().winningNumber <= 9))
+          && incoming().createdAt is string && incoming().createdAt.size() <= 40
+          && (!('settledAt' in incoming()) || (incoming().settledAt is string && incoming().settledAt.size() <= 40));
+        allow delete: if isAdmin();
+      }
     }
 
     // Users & Wallets (PII strictly isolated to Owner or Admin)
@@ -302,9 +356,10 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'updatedAt'])) ||
-          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'address', 'city', 'pincode', 'updatedAt'])) ||
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalDeposited', 'totalWithdrawn', 'displayName', 'blocked', 'blockedReason', 'blockedAt', 'updatedAt'])) ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'address', 'city', 'pincode', 'lastGameOpened', 'lastGameOpenedAt', 'lastActiveAt', 'updatedAt'])) ||
           (isOwner(userId)
+            && (!('blocked' in existing()) || existing().blocked != true)
             && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'totalWithdrawn', 'updatedAt'])
             && incoming().balance <= existing().balance
             && incoming().totalDeposited == existing().totalDeposited
@@ -362,6 +417,7 @@ service cloud.firestore {
         && incoming().status == 'pending'
         && incoming().payout == 0
         && incoming().createdAt == request.time
+        && (!('blocked' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.blocked != true)
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().totalAmount + 0.01
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.balance - incoming().totalAmount - 0.01;
       allow update: if isSignedIn()

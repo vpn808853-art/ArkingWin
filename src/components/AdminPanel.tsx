@@ -66,6 +66,7 @@ import {
   UpiWithdrawal,
 } from '../types/game';
 import { PaymentMethodTag } from './PaymentMethodIcon';
+import { AdminUsersTab } from './AdminUsersTab';
 
 interface AdminPanelProps {
   isOpen: boolean;
@@ -80,7 +81,7 @@ interface AdminPanelProps {
   onToast: (kind: ToastKind, title: string, description?: string) => void;
 }
 
-type AdminTab = 'round' | 'traffic' | 'payments' | 'gateway' | 'settings';
+type AdminTab = 'round' | 'traffic' | 'users' | 'payments' | 'gateway' | 'settings';
 
 const ADMIN_PIN = '1234';
 
@@ -128,6 +129,7 @@ export function AdminPanel({
   const [withdrawals, setWithdrawals] = useState<UpiWithdrawal[]>([]);
   const [trafficUsers, setTrafficUsers] = useState<AdminTrafficUser[]>([]);
   const [trafficSearch, setTrafficSearch] = useState('');
+  const [selectedManageUserId, setSelectedManageUserId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   // UPI & Merchant QR Gateway State
@@ -609,7 +611,7 @@ export function AdminPanel({
               </div>
 
               {unlocked && (
-                <div className="relative mt-4 grid grid-cols-5 gap-1.5 bg-black/35 p-1.5 rounded-2xl ring-1 ring-white/10 shadow-[inset_0_2px_6px_rgba(0,0,0,0.45)]">
+                <div className="relative mt-4 grid grid-cols-6 gap-1 bg-black/35 p-1.5 rounded-2xl ring-1 ring-white/10 shadow-[inset_0_2px_6px_rgba(0,0,0,0.45)]">
                   {(
                     [
                       {
@@ -627,6 +629,14 @@ export function AdminPanel({
                         iconActive: 'text-sky-700',
                         iconIdle: 'text-sky-300',
                         lip: 'border-b-sky-600',
+                      },
+                      {
+                        id: 'users' as AdminTab,
+                        label: 'Users',
+                        Icon: Users,
+                        iconActive: 'text-indigo-700',
+                        iconIdle: 'text-indigo-300',
+                        lip: 'border-b-indigo-600',
                       },
                       {
                         id: 'payments' as AdminTab,
@@ -1210,15 +1220,29 @@ export function AdminPanel({
                       ) : (
                         <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
                           {trafficMetrics.filteredUsers.map((u) => (
-                            <div
+                            <button
                               key={`${u.source}_${u.id}`}
-                              className="rounded-2xl border border-slate-200 border-b-[3px] border-b-slate-300/80 bg-white p-3 flex items-center justify-between gap-2 shadow-xs"
+                              type="button"
+                              onClick={() => {
+                                setSelectedManageUserId(u.id);
+                                setActiveTab('users');
+                              }}
+                              className={`w-full text-left rounded-2xl border border-b-[3px] p-3 flex items-center justify-between gap-2 shadow-xs cursor-pointer transition-all hover:bg-slate-50 active:translate-y-[1px] ${
+                                u.blocked
+                                  ? 'border-rose-200 border-b-rose-400 bg-rose-50/60'
+                                  : 'border-slate-200 border-b-slate-300/80 bg-white'
+                              }`}
                             >
                               <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
                                   <p className="text-xs font-extrabold text-slate-900 truncate">
                                     {u.displayName}
                                   </p>
+                                  {u.blocked && (
+                                    <span className="px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[8px] font-extrabold uppercase shrink-0">
+                                      Blocked
+                                    </span>
+                                  )}
                                   <span
                                     className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold uppercase shrink-0 ${
                                       u.source === 'one_click'
@@ -1244,16 +1268,27 @@ export function AdminPanel({
                                 <p className="text-xs font-extrabold font-mono tabular-nums text-slate-900">
                                   ₹{u.balance.toFixed(2)}
                                 </p>
-                                <p className="text-[10px] text-slate-500 font-mono">
-                                  Dep ₹{u.totalDeposited}
+                                <p className="text-[10px] text-emerald-700 font-bold">
+                                  Control →
                                 </p>
                               </div>
-                            </div>
+                            </button>
                           ))}
                         </div>
                       )}
                     </section>
                   </div>
+                )}
+
+                {/* TAB 2.5: FULL USER CONTROL CENTER */}
+                {activeTab === 'users' && (
+                  <AdminUsersTab
+                    users={trafficUsers}
+                    isFirebaseAdmin={isFirebaseAdmin}
+                    preselectedUserId={selectedManageUserId}
+                    onClearPreselected={() => setSelectedManageUserId(null)}
+                    onToast={onToast}
+                  />
                 )}
 
                 {/* TAB 3: PENDING DEPOSITS & WITHDRAWALS */}

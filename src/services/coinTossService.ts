@@ -19,6 +19,7 @@ import {
 } from '../types/game';
 import { round2 } from './gameEngine';
 import { loadSandboxState, saveSandboxState } from './sandboxStore';
+import { recordUserGameOpened, syncMemberGameLogToFirestore } from './adminUserService';
 
 export type CoinSide = 'head' | 'tail';
 
@@ -201,6 +202,10 @@ export async function playCoinTossFlip(params: {
     state.transactions = [...nextTxs, ...state.transactions].slice(0, 50);
     saveSandboxState(state);
 
+    if (state.wallet.uid && /^[0-9]{10}$/.test(state.wallet.uid)) {
+      void syncMemberGameLogToFirestore(state.wallet.uid, bet);
+    }
+
     return {
       bet,
       pick: params.pick,
@@ -341,6 +346,8 @@ export async function playCoinTossFlip(params: {
       createdAt: new Date().toISOString(),
       settledAt: new Date().toISOString(),
     };
+
+    void recordUserGameOpened(uid, null, 'coin_toss', true);
 
     return {
       bet: settledBet,

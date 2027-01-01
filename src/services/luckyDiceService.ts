@@ -19,6 +19,7 @@ import {
 } from '../types/game';
 import { round2 } from './gameEngine';
 import { loadSandboxState, saveSandboxState } from './sandboxStore';
+import { recordUserGameOpened, syncMemberGameLogToFirestore } from './adminUserService';
 
 export type DiceChoice = 'down' | 'seven' | 'up';
 
@@ -267,6 +268,10 @@ export async function playLuckyDiceRoll(params: {
     state.transactions = [...nextTxs, ...state.transactions].slice(0, 50);
     saveSandboxState(state);
 
+    if (state.wallet.uid && /^[0-9]{10}$/.test(state.wallet.uid)) {
+      void syncMemberGameLogToFirestore(state.wallet.uid, bet);
+    }
+
     return {
       bet,
       choice: params.choice,
@@ -407,6 +412,8 @@ export async function playLuckyDiceRoll(params: {
       createdAt: new Date().toISOString(),
       settledAt: new Date().toISOString(),
     };
+
+    void recordUserGameOpened(uid, null, 'lucky_dice', true);
 
     return {
       bet: settledBet,

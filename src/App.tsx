@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Home, LogIn, Settings, Shield, Trophy, User, Wallet } from 'lucide-react';
+import { Ban, Headphones, Home, LogIn, LogOut, Settings, Shield, Trophy, User, Wallet } from 'lucide-react';
 import { SANDBOX_UID, testFirestoreConnection } from './config/firebase';
 import {
   AuthSessionState,
   MemberSession,
+  signOutUser,
   subscribeAuthState,
 } from './services/authService';
+import { recordUserGameOpened } from './services/adminUserService';
 import { setSandboxScope } from './services/sandboxStore';
 import {
   getCurrentPeriodClock,
@@ -27,6 +29,7 @@ import {
 } from './services/upiService';
 import {
   placeBetAtomic,
+  RemoteBlockState,
   settleBetAtomic,
   subscribeMemberRemoteSync,
   subscribeUserBets,
@@ -91,6 +94,7 @@ function ArkingWinApp() {
   const [memberSession, setMemberSession] = useState<MemberSession | null>(null);
 
   const [wallet, setWallet] = useState<UserWallet>(ZERO_WALLET);
+  const [memberBlockState, setMemberBlockState] = useState<RemoteBlockState | null>(null);
   const [periods, setPeriods] = useState<GamePeriod[]>([]);
   const [bets, setBets] = useState<BetOrder[]>([]);
   const [deposits, setDeposits] = useState<UpiDeposit[]>([]);
@@ -180,6 +184,7 @@ function ArkingWinApp() {
     if (!authSession.authReady) return;
     if (isSignedOut) {
       setWallet(ZERO_WALLET);
+      setMemberBlockState(null);
       setBets([]);
       setDeposits([]);
       setWithdrawals([]);
@@ -196,8 +201,12 @@ function ArkingWinApp() {
     const unsubTx = subscribeUserTransactions(activeUid, setTransactions);
     const unsubMemberRemote =
       !activeUid && memberSession?.userId10
-        ? subscribeMemberRemoteSync(memberSession.userId10)
-        : () => {};
+        ? subscribeMemberRemoteSync(memberSession.userId10, (blockState) => {
+            setMemberBlockState(blockState);
+          })
+        : () => {
+            setMemberBlockState(null);
+          };
 
     return () => {
       unsubWallet();
@@ -456,6 +465,9 @@ function ArkingWinApp() {
 
   const handleSwitchTab = (tab: BottomNavTab) => {
     setNavTab(tab);
+    if (tab === 'win') {
+      void recordUserGameOpened(activeUid, memberSession?.userId10 ?? null, 'parity');
+    }
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -484,6 +496,90 @@ function ArkingWinApp() {
         />
         <ToastContainer toasts={toasts} onDismiss={dismissToast} />
       </>
+    );
+  }
+
+  // Enforce Admin Block in real time on both Google Auth and 10-digit Member ID accounts
+  const effectiveBlocked =
+    !authSession.isAdmin &&
+    Boolean(
+      memberBlockState
+        ? memberBlockState.blocked
+        : wallet.blocked
+    );
+  const effectiveBlockedReason = (
+    memberBlockState?.blocked
+      ? memberBlockState.blockedReason
+      : wallet.blockedReason
+  )?.trim();
+
+  if (effectiveBlocked) {
+    return (
+      <div className="fixed inset-0 z-[60] min-h-screen bg-gradient-to-br from-[#07111F] via-[#0F2537] to-[#2B0F1A] flex items-center justify-center p-4 overflow-y-auto">
+        <div className="w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow-[0_24px_60px_-15px_rgba(0,0,0,0.65)] border-b-[5px] border-rose-500 space-y-4">
+          <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-br from-rose-500 to-rose-700 text-white flex items-center justify-center shadow-[0_10px_22px_-6px_rgba(225,29,72,0.55)] border-b-[4px] border-rose-900">
+            <Ban className="w-8 h-8" />
+          </div>
+          <div>
+            <h1 className="text-xl font-extrabold text-slate-900">
+              Account Blocked
+            </h1>
+            <p className="text-[11px] font-semibold text-rose-600 mt-0.5">
+              Access suspended by ArkingWin
+            </p>
+          </div>
+
+          <div className="rounded-2xl bg-rose-50 border border-rose-200 px-4 py-3 text-left">
+            <p className="text-[10px] font-extrabold uppercase tracking-wider text-rose-700 mb-1">
+              Notice
+            </p>
+            <p className="text-xs font-bold text-slate-900 leading-relaxed whitespace-pre-wrap break-words">
+              {effectiveBlockedReason ||
+                'Your account has been temporarily blocked. Please contact Customer Support to unlock your account.'}
+            </p>
+          </div>
+
+          <div className="space-y-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => setSupportModalOpen(true)}
+              className="w-full min-h-[46px] rounded-2xl bg-gradient-to-b from-emerald-500 to-emerald-600 hover:brightness-105 text-white text-xs font-extrabold border-b-[4px] border-emerald-800 shadow-[0_8px_18px_-6px_rgba(5,150,105,0.55)] active:translate-y-[2px] active:border-b-[1px] transition-all flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Headphones className="w-4 h-4" />
+              <span>Contact Customer Support</span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setMemberBlockState(null);
+                if (authSession.user) {
+                  await signOutUser();
+                } else {
+                  setMemberSession(null);
+                }
+              }}
+              className="w-full min-h-[42px] rounded-2xl border border-slate-200 border-b-[3px] border-b-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+        <SupportModal
+          isOpen={supportModalOpen}
+          supportConfig={supportConfig}
+          wallet={wallet}
+          deposits={deposits}
+          withdrawals={withdrawals}
+          gameSettings={gameSettings}
+          isAdmin={false}
+          onOpenRecharge={() => {}}
+          onOpenRules={() => {}}
+          onClose={() => setSupportModalOpen(false)}
+          onToast={pushToast}
+        />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </div>
     );
   }
 
@@ -625,6 +721,7 @@ function ArkingWinApp() {
         {navTab === 'home' && (
           <HomeView
             uid={activeUid}
+            memberId={memberSession?.userId10 ?? null}
             balance={wallet.balance}
             serviceFeePercent={gameSettings.serviceFeePercent}
             bets={bets}
