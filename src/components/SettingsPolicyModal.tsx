@@ -323,8 +323,8 @@ export function SettingsPolicyModal({
                     <ul className="list-disc pl-4 space-y-1">
                       <li>
                         All new accounts start with <strong>₹0.00</strong>{' '}
-                        balance. Funds are credited only after verified UPI or
-                        Cashfree deposit completion.
+                        balance. Funds are credited only after verified UPI / QR
+                        payment and 12-digit UTR verification.
                       </li>
                       <li>
                         Minimum deposit is ₹100 and minimum withdrawal is ₹100.

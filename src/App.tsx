@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Home, LogIn, Settings, Shield, Trophy, User } from 'lucide-react';
+import { Home, LogIn, Settings, Shield, Trophy, User, Wallet } from 'lucide-react';
 import { SANDBOX_UID, testFirestoreConnection } from './config/firebase';
 import {
   AuthSessionState,
@@ -34,9 +34,14 @@ import {
   subscribeUserWallet,
 } from './services/walletService';
 import {
+  getLocalSupportConfig,
+  subscribeCustomerSupportConfig,
+} from './services/supportService';
+import {
   BetOrder,
   BetSelectionType,
   BottomNavTab,
+  CustomerSupportConfig,
   GameMode,
   GamePeriod,
   GameSettings,
@@ -58,6 +63,7 @@ import { MyAccountView } from './components/MyAccountView';
 import { RecordsTable } from './components/RecordsTable';
 import { RulesModal } from './components/RulesModal';
 import { SettingsPolicyModal } from './components/SettingsPolicyModal';
+import { SupportModal } from './components/SupportModal';
 import { ToastContainer } from './components/ToastContainer';
 import { savePendingCashfreeOrder, UpiModal } from './components/UpiModal';
 import { WalletCard } from './components/WalletCard';
@@ -100,10 +106,14 @@ function ArkingWinApp() {
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'profile' | 'policy'>('profile');
+  const [supportModalOpen, setSupportModalOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [gameSettings, setGameSettings] = useState<GameSettings>(() => getGameSettings());
   const [gatewayConfig, setGatewayConfig] = useState<PaymentGatewayConfig>(() =>
     getLocalGatewayConfig()
+  );
+  const [supportConfig, setSupportConfig] = useState<CustomerSupportConfig>(() =>
+    getLocalSupportConfig()
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -122,13 +132,15 @@ function ArkingWinApp() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Boot connectivity check, settings sync & Auth state listener
+  // Boot connectivity check, settings sync, support sync & Auth state listener
   useEffect(() => {
     testFirestoreConnection();
     const unsubSettings = subscribeGameSettings(setGameSettings);
+    const unsubSupport = subscribeCustomerSupportConfig(setSupportConfig);
     const unsubAuth = subscribeAuthState(setAuthSession);
     return () => {
       unsubSettings();
+      unsubSupport();
       unsubAuth();
     };
   }, []);
@@ -476,16 +488,16 @@ function ArkingWinApp() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F4F6F9] text-slate-900 pb-20 md:pb-10">
-      {/* Top Bar Contract: 3 clean zones */}
-      <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+    <div className="min-h-screen bg-[#EEF2F6] text-slate-900 pb-24 md:pb-12">
+      {/* Top Bar Contract: clean sticky header with live wallet balance */}
+      <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200/75 shadow-[0_1px_12px_-4px_rgba(15,23,42,0.06)]">
+        <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-6">
           <button
             type="button"
             onClick={() => handleSwitchTab('home')}
-            className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            ArkingWin
+            Arking<span className="text-emerald-600">Win</span>
           </button>
 
           <nav
@@ -512,7 +524,24 @@ function ArkingWinApp() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 min-w-0">
+            <button
+              type="button"
+              onClick={handleOpenRecharge}
+              aria-label="Wallet balance and recharge"
+              className="min-h-[36px] max-w-[140px] sm:max-w-[180px] px-2 sm:px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100/80 border border-emerald-200/90 flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 shadow-[0_1px_4px_-2px_rgba(16,185,129,0.3)]"
+            >
+              <Wallet className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <div className="text-left leading-none min-w-0">
+                <p className="text-[9px] font-bold text-emerald-700/90 uppercase tracking-wide">
+                  Wallet
+                </p>
+                <p className="text-[10px] sm:text-xs font-extrabold font-mono tabular-nums text-slate-900 truncate mt-0.5">
+                  ₹{wallet.balance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </p>
+              </div>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -520,7 +549,7 @@ function ArkingWinApp() {
                 setSettingsOpen(true);
               }}
               aria-label="Open Settings and Policy"
-              className="min-h-[38px] px-2.5 sm:px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              className="min-h-[36px] px-2 sm:px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
               <Settings className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Settings</span>
@@ -531,7 +560,7 @@ function ArkingWinApp() {
                 type="button"
                 onClick={() => setAdminOpen(true)}
                 aria-label="Open Admin Drawer"
-                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                className="min-h-[36px] px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#0A1628] to-[#0A3431] hover:opacity-90 text-white text-[11px] sm:text-xs font-bold flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-all shadow-xs"
               >
                 <Shield className="w-3.5 h-3.5" />
                 <span>Admin</span>
@@ -540,15 +569,15 @@ function ArkingWinApp() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('my')}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-mono font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                className="min-h-[36px] px-2 sm:px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-[10px] sm:text-xs font-mono font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
               >
-                ID: {memberSession.userId10}
+                ID: {memberSession.userId10.slice(-4)}
               </button>
             ) : !authSession.user ? (
               <button
                 type="button"
                 onClick={() => handleSwitchTab('my')}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                className="min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
               >
                 <LogIn className="w-3.5 h-3.5" />
                 <span>Login</span>
@@ -564,7 +593,7 @@ function ArkingWinApp() {
         <div
           role="tablist"
           aria-label="Mobile Section Switcher"
-          className="md:hidden grid grid-cols-3 gap-1 p-1 mb-4 bg-white border border-slate-200 rounded-xl"
+          className="md:hidden grid grid-cols-3 gap-1 p-1.5 mb-4 bg-white rounded-2xl shadow-[0_4px_14px_-6px_rgba(15,23,42,0.1)] ring-1 ring-slate-200/80"
         >
           {(
             [
@@ -581,10 +610,10 @@ function ArkingWinApp() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => handleSwitchTab(id)}
-                className={`min-h-[40px] rounded-lg text-xs font-bold touch-manipulation transition-colors ${
+                className={`min-h-[40px] rounded-xl text-xs font-extrabold touch-manipulation transition-all ${
                   active
-                    ? 'bg-slate-900 text-white'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-gradient-to-r from-[#0A1628] to-[#0A3431] text-white shadow-xs'
+                    : 'text-slate-500 hover:text-slate-900'
                 }`}
               >
                 {label}
@@ -595,10 +624,14 @@ function ArkingWinApp() {
 
         {navTab === 'home' && (
           <HomeView
+            uid={activeUid}
             balance={wallet.balance}
+            serviceFeePercent={gameSettings.serviceFeePercent}
+            bets={bets}
             clock={clock}
             onPlayMode={() => handleSwitchTab('win')}
             onRecharge={handleOpenRecharge}
+            onToast={pushToast}
           />
         )}
 
@@ -651,6 +684,7 @@ function ArkingWinApp() {
                 setSettingsTab(tab);
                 setSettingsOpen(true);
               }}
+              onOpenSupport={() => setSupportModalOpen(true)}
               onMemberLogout={() => setMemberSession(null)}
               onToast={pushToast}
             />
@@ -661,9 +695,9 @@ function ArkingWinApp() {
       {/* Mobile Fixed Bottom Navigation */}
       <nav
         aria-label="Mobile Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-white border-t border-slate-200 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] pb-safe"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-t border-slate-200/80 shadow-[0_-6px_22px_-8px_rgba(15,23,42,0.12)] pb-safe"
       >
-        <div className="grid grid-cols-3 h-14 items-stretch">
+        <div className="grid grid-cols-3 h-15 items-stretch">
           {(
             [
               { id: 'home', label: 'Home', Icon: Home },
@@ -677,11 +711,17 @@ function ArkingWinApp() {
                 key={id}
                 type="button"
                 onClick={() => handleSwitchTab(id)}
-                className={`w-full h-14 min-h-[44px] flex flex-col items-center justify-center touch-manipulation select-none cursor-pointer active:bg-slate-100 transition-colors ${
-                  active ? 'text-emerald-700 font-bold' : 'text-slate-500 font-medium'
+                className={`w-full h-15 min-h-[44px] flex flex-col items-center justify-center touch-manipulation select-none cursor-pointer transition-colors ${
+                  active ? 'text-emerald-700 font-extrabold' : 'text-slate-400 font-semibold'
                 }`}
               >
-                <Icon className="w-5 h-5" />
+                <span
+                  className={`px-4 py-1 rounded-xl transition-colors ${
+                    active ? 'bg-emerald-50 text-emerald-700' : ''
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                </span>
                 <span className="text-[11px] leading-tight mt-0.5">{label}</span>
               </button>
             );
@@ -713,6 +753,7 @@ function ArkingWinApp() {
         gatewayConfig={gatewayConfig}
         isAdmin={authSession.isAdmin}
         onClose={() => setUpiModalOpen(false)}
+        onOpenSupport={() => setSupportModalOpen(true)}
         onToast={pushToast}
       />
 
@@ -733,6 +774,20 @@ function ArkingWinApp() {
         onToast={pushToast}
       />
 
+      <SupportModal
+        isOpen={supportModalOpen}
+        supportConfig={supportConfig}
+        wallet={wallet}
+        deposits={deposits}
+        withdrawals={withdrawals}
+        gameSettings={gameSettings}
+        isAdmin={authSession.isAdmin}
+        onOpenRecharge={handleOpenRecharge}
+        onOpenRules={() => setRulesModalOpen(true)}
+        onClose={() => setSupportModalOpen(false)}
+        onToast={pushToast}
+      />
+
       {authSession.isAdmin && (
         <AdminPanel
           isOpen={adminOpen}
@@ -742,6 +797,7 @@ function ArkingWinApp() {
           currentDisplayPeriod={clock.displayPeriod}
           gameSettings={gameSettings}
           gatewayConfig={gatewayConfig}
+          supportConfig={supportConfig}
           onClose={() => setAdminOpen(false)}
           onToast={pushToast}
         />

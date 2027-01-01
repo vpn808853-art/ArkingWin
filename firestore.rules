@@ -135,14 +135,15 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'depositId', 'userId', 'userEmail', 'amount', 'utr',
-          'upiId', 'status', 'adminNote', 'createdAt', 'reviewedAt'
+          'upiId', 'paymentMethod', 'status', 'adminNote', 'createdAt', 'reviewedAt'
         ])
         && isValidId(data.depositId)
         && isValidId(data.userId)
         && data.userEmail is string && data.userEmail.size() <= 120
-        && data.amount is number && data.amount >= 100 && data.amount <= 100000
+        && data.amount is number && data.amount >= (isAdmin() ? 1 : 100) && data.amount <= 100000
         && data.utr is string && data.utr.size() == 12 && data.utr.matches('^[0-9]{12}$')
         && data.upiId is string && data.upiId.size() >= 3 && data.upiId.size() <= 100
+        && (!('paymentMethod' in data) || data.paymentMethod in ['gpay', 'phonepe', 'paytm', 'fampay', 'upi'])
         && data.status in ['pending', 'approved', 'rejected']
         && data.adminNote is string && data.adminNote.size() <= 200
         && data.createdAt is timestamp
@@ -205,6 +206,23 @@ service cloud.firestore {
         )
         && data.gatewayMode in ['upi_qr', 'cashfree', 'both']
         && data.cashfreeEnv in ['sandbox', 'production']
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSupportConfig(data) {
+      return data.keys().hasAll([
+          'telegramLink', 'whatsappLink', 'supportEmail', 'supportNote', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'telegramLink', 'whatsappLink', 'supportEmail', 'supportNote', 'updatedBy', 'updatedAt'
+        ])
+        && data.telegramLink is string && data.telegramLink.size() <= 240
+        && (data.telegramLink == '' || data.telegramLink.matches('^https://.+$'))
+        && data.whatsappLink is string && data.whatsappLink.size() <= 240
+        && (data.whatsappLink == '' || data.whatsappLink.matches('^https://.+$'))
+        && data.supportEmail is string && data.supportEmail.size() <= 120
+        && data.supportNote is string && data.supportNote.size() <= 200
         && isValidId(data.updatedBy)
         && data.updatedAt is timestamp;
     }
@@ -455,15 +473,17 @@ service cloud.firestore {
       allow create, update, delete: if isAdmin();
     }
 
-    // Payment Gateway & UPI/QR Public Config (Readable by players, Admin writable only)
+    // Payment Gateway & Customer Support Public Config (Readable by players, Admin writable only)
     match /appConfig/{configId} {
-      allow get: if configId == 'payment_gateway' || (isValidId(configId) && isSignedIn());
+      allow get: if configId == 'payment_gateway' || configId == 'customer_support' || (isValidId(configId) && isSignedIn());
       allow list: if isAdmin();
       allow create, update: if isAdmin()
-        && configId == 'payment_gateway'
-        && isValidPaymentGatewayConfig(incoming())
         && incoming().updatedBy == request.auth.uid
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (configId == 'payment_gateway' && isValidPaymentGatewayConfig(incoming())) ||
+          (configId == 'customer_support' && isValidSupportConfig(incoming()))
+        );
     }
   }
 }

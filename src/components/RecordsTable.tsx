@@ -58,16 +58,16 @@ export function RecordsTable({ activeMode, periods, bets }: RecordsTableProps) {
   const modeBets = bets.filter((b) => b.mode === activeMode);
 
   return (
-    <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+    <section className="bg-white rounded-3xl overflow-hidden shadow-[0_6px_22px_-10px_rgba(15,23,42,0.12)] ring-1 ring-slate-200/80">
       {/* Sub-tabs */}
-      <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-50 p-1 gap-1">
+      <div className="grid grid-cols-2 border-b border-slate-100 bg-slate-50/80 p-1.5 gap-1">
         <button
           type="button"
           onClick={() => setTab('record')}
-          className={`min-h-[44px] px-3 py-2 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
+          className={`min-h-[44px] px-3 py-2 rounded-xl text-sm font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             tab === 'record'
-              ? 'bg-white text-slate-900 shadow-sm'
-              : 'text-slate-600 hover:text-slate-900'
+              ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/70'
+              : 'text-slate-500 hover:text-slate-900'
           }`}
         >
           <Trophy className="w-4 h-4 text-amber-500 shrink-0" />
@@ -77,13 +77,13 @@ export function RecordsTable({ activeMode, periods, bets }: RecordsTableProps) {
         <button
           type="button"
           onClick={() => setTab('orders')}
-          className={`min-h-[44px] px-3 py-2 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
+          className={`min-h-[44px] px-3 py-2 rounded-xl text-sm font-bold transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
             tab === 'orders'
-              ? 'bg-white text-slate-900 shadow-sm'
-              : 'text-slate-600 hover:text-slate-900'
+              ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/70'
+              : 'text-slate-500 hover:text-slate-900'
           }`}
         >
-          <Clock3 className="w-4 h-4 text-slate-500 shrink-0" />
+          <Clock3 className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>My Orders ({modeBets.length})</span>
         </button>
       </div>

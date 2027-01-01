@@ -39,6 +39,7 @@ import { toMillis } from './walletService';
 export const MERCHANT_UPI_ID = 'arkingwin.pay@okaxis';
 export const MERCHANT_NAME = 'ArkingWin Wallet';
 export const MIN_DEPOSIT = 100;
+export const ADMIN_MIN_DEPOSIT = 1;
 export const MAX_DEPOSIT = 50000;
 export const MIN_WITHDRAWAL = 100;
 export const MAX_WITHDRAWAL = 50000;
@@ -49,7 +50,7 @@ export const DEFAULT_GATEWAY_CONFIG: PaymentGatewayConfig = {
   upiId: MERCHANT_UPI_ID,
   merchantName: MERCHANT_NAME,
   customQrDataUrl: '',
-  gatewayMode: 'cashfree',
+  gatewayMode: 'upi_qr',
   cashfreeEnv: 'production',
 };
 
@@ -74,7 +75,7 @@ export function getLocalGatewayConfig(): PaymentGatewayConfig {
     const raw = localStorage.getItem(GATEWAY_STORAGE_KEY);
     if (!raw) return DEFAULT_GATEWAY_CONFIG;
     const parsed = JSON.parse(raw) as Partial<PaymentGatewayConfig>;
-    const gatewayMode: GatewayMode = 'cashfree';
+    const gatewayMode: GatewayMode = 'upi_qr';
     const cashfreeEnv: CashfreeEnv =
       parsed.cashfreeEnv === 'sandbox' ? 'sandbox' : 'production';
     const upiId =
@@ -141,7 +142,7 @@ export function subscribePaymentGatewayConfig(
           customQrDataUrl: isValidCustomQrUrl(data.customQrDataUrl || '')
             ? data.customQrDataUrl || ''
             : '',
-          gatewayMode: 'cashfree',
+          gatewayMode: 'upi_qr',
           cashfreeEnv:
             data.cashfreeEnv === 'sandbox' ? 'sandbox' : 'production',
         };
@@ -183,7 +184,7 @@ export async function savePaymentGatewayConfig(
     upiId: cleanUpi,
     merchantName: cleanName,
     customQrDataUrl: input.customQrDataUrl,
-    gatewayMode: 'cashfree',
+    gatewayMode: 'upi_qr',
     cashfreeEnv: input.cashfreeEnv,
   };
 
@@ -210,21 +211,50 @@ function generateId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`;
 }
 
+export type UpiAppTarget = 'upi' | 'gpay' | 'phonepe' | 'paytm' | 'fampay';
+
 export function buildUpiDeepLink(
   amount: number,
   refId: string,
   upiId = MERCHANT_UPI_ID,
   merchantName = MERCHANT_NAME
 ): string {
-  const params = new URLSearchParams({
-    pa: upiId.trim() || MERCHANT_UPI_ID,
-    pn: merchantName.trim() || MERCHANT_NAME,
-    am: amount.toFixed(2),
-    cu: 'INR',
-    tn: `ArkingWin Recharge ${refId}`,
-    tr: refId,
-  });
-  return `upi://pay?${params.toString()}`;
+  return buildUpiAppDeepLink('upi', amount, refId, upiId, merchantName);
+}
+
+export function buildUpiAppDeepLink(
+  app: UpiAppTarget,
+  amount: number,
+  refId: string,
+  upiId = MERCHANT_UPI_ID,
+  merchantName = MERCHANT_NAME
+): string {
+  const safeUpi = upiId.trim() || MERCHANT_UPI_ID;
+  const safeName = merchantName.trim() || MERCHANT_NAME;
+  const pairs: [string, string][] = [
+    ['pa', safeUpi],
+    ['pn', safeName],
+    ['am', amount.toFixed(2)],
+    ['cu', 'INR'],
+    ['tn', `ArkingWin Recharge ${refId}`],
+    ['tr', refId],
+  ];
+  const queryStr = pairs
+    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+    .join('&');
+
+  switch (app) {
+    case 'gpay':
+      return `tez://upi/pay?${queryStr}`;
+    case 'phonepe':
+      return `phonepe://pay?${queryStr}`;
+    case 'paytm':
+      return `paytmmp://pay?${queryStr}`;
+    case 'fampay':
+    case 'upi':
+    default:
+      return `upi://pay?${queryStr}`;
+  }
 }
 
 export async function generateUpiQrDataUrl(upiDeepLink: string): Promise<string> {
@@ -581,13 +611,18 @@ export async function submitUpiDeposit(params: {
   amount: number;
   utr: string;
   upiId?: string;
+  paymentMethod?: UpiAppTarget;
+  isAdmin?: boolean;
 }): Promise<UpiDeposit> {
   const cleanUtr = params.utr.trim();
   if (!/^[0-9]{12}$/.test(cleanUtr)) {
     throw new Error('Please enter a valid 12-digit numeric UTR / Reference ID.');
   }
-  if (params.amount < MIN_DEPOSIT || params.amount > MAX_DEPOSIT) {
-    throw new Error(`Deposit amount must be between ₹${MIN_DEPOSIT} and ₹${MAX_DEPOSIT}.`);
+  const minAllowed = params.isAdmin ? ADMIN_MIN_DEPOSIT : MIN_DEPOSIT;
+  if (params.amount < minAllowed || params.amount > MAX_DEPOSIT) {
+    throw new Error(
+      `Deposit amount must be between ₹${minAllowed} and ₹${MAX_DEPOSIT.toLocaleString('en-IN')}.`
+    );
   }
 
   const depositId = generateId('dep');
@@ -595,6 +630,7 @@ export async function submitUpiDeposit(params: {
     params.upiId && isValidUpiHandle(params.upiId)
       ? params.upiId.trim()
       : getLocalGatewayConfig().upiId;
+  const paymentMethod: UpiAppTarget = params.paymentMethod || 'upi';
 
   // Sandbox / 10-Digit Member Mode
   if (!isFirebaseConfigured || !params.uid || params.uid === SANDBOX_UID || !db) {
@@ -609,6 +645,7 @@ export async function submitUpiDeposit(params: {
       amount: params.amount,
       utr: cleanUtr,
       upiId: activeUpiId,
+      paymentMethod,
       status: 'pending',
       adminNote: '',
       createdAt: new Date().toISOString(),
@@ -625,6 +662,7 @@ export async function submitUpiDeposit(params: {
         amount: params.amount,
         utr: cleanUtr,
         upiId: activeUpiId,
+        paymentMethod,
         status: 'pending',
         adminNote: '',
         createdAt: serverTimestamp(),
@@ -645,6 +683,7 @@ export async function submitUpiDeposit(params: {
     amount: params.amount,
     utr: cleanUtr,
     upiId: activeUpiId,
+    paymentMethod,
     status: 'pending',
     adminNote: '',
     createdAt: serverTimestamp(),

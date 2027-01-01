@@ -92,6 +92,8 @@ export interface BetOrder {
 
 export type DepositStatus = 'pending' | 'approved' | 'rejected';
 
+export type UpiPaymentMethod = 'gpay' | 'phonepe' | 'paytm' | 'fampay' | 'upi';
+
 export interface UpiDeposit {
   depositId: string;
   userId: string;
@@ -99,6 +101,7 @@ export interface UpiDeposit {
   amount: number;
   utr: string;
   upiId: string;
+  paymentMethod?: UpiPaymentMethod;
   status: DepositStatus;
   adminNote: string;
   createdAt?: unknown;
@@ -162,3 +165,11 @@ export interface PaymentGatewayConfig {
   updatedAt?: unknown;
 }
 
+export interface CustomerSupportConfig {
+  telegramLink: string;
+  whatsappLink: string;
+  supportEmail: string;
+  supportNote: string;
+  updatedBy?: string;
+  updatedAt?: unknown;
+}
